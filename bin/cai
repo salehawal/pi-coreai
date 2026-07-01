@@ -1,0 +1,1072 @@
+#!/usr/bin/env node
+/**
+ * Pi CoreAI — cai CLI
+ *
+ * Communicates with the coreai daemon via Unix domain socket (JSON-RPC 2.0).
+ * Thin client for all CoreAI operations.
+ *
+ * Commands:
+ *   status           Live htop-style dashboard (via daemon IPC)
+ *   sessions         List sessions (--id for detail, --log for activity log)
+ *   university       University status & research (--run to trigger)
+ *   compact          Archive old sessions, dedup skills, prune agents
+ *   agents           Show agent hierarchy tree
+ *   goal add <desc>  Create a new goal
+ *   goal list        List all goals with tasks
+ *   approve <id>     Approve a pending spawn request
+ *   deny <id>        Deny a pending spawn request
+ *   start            Start the coreai daemon
+ *   stop             Stop the coreai daemon
+ *   restart          Restart the coreai daemon
+ *   logs [--follow]  View daemon logs
+ *   config           View or set configuration
+ *   init             Initialize CoreAI (install service + CLI)
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import * as net from 'node:net';
+
+const HOME = os.homedir();
+const STATE_DIR = path.join(HOME, '.pi', 'extensions', 'pi-coreai');
+const SOCKET_FILE = path.join(STATE_DIR, 'daemon.sock');
+const PID_FILE = path.join(STATE_DIR, 'daemon.pid');
+const STATUS_FILE = path.join(STATE_DIR, 'daemon.status.json');
+const LOG_FILE = path.join(STATE_DIR, 'daemon.log');
+const DB_FILE = path.join(STATE_DIR, 'coreai.db');
+const SERVICE_SCRIPT = new URL('../service/coreai.mjs', import.meta.url).pathname;
+const SERVICE_FILE = new URL('../service/coreai.service', import.meta.url).pathname;
+
+// ─── IPC Client ─────────────────────────────────────────────────────────────
+
+function sendIpcRequest(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(SOCKET_FILE)) {
+      reject(new Error('Daemon not running. Start it with: cai start'));
+      return;
+    }
+
+    const client = net.createConnection(SOCKET_FILE, () => {
+      const request = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+      client.write(request + '\n');
+    });
+
+    let buffer = '';
+    const timeout = setTimeout(() => {
+      client.destroy();
+      reject(new Error('IPC request timed out'));
+    }, 10000);
+
+    client.on('data', (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split('\n');
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const response = JSON.parse(line);
+          clearTimeout(timeout);
+          client.destroy();
+          if (response.error) reject(new Error(response.error.message));
+          else resolve(response.result);
+        } catch {}
+      }
+    });
+
+    client.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+  });
+}
+
+// ─── Formatting Helpers ─────────────────────────────────────────────────────
+
+function formatTimestamp(ts) {
+  if (!ts) return '-';
+  return new Date(ts).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function formatDuration(startMs, endMs) {
+  if (!startMs) return '-';
+  const dur = Math.floor(((endMs || Date.now()) - startMs) / 1000);
+  if (dur < 60) return `${dur}s`;
+  if (dur < 3600) return `${Math.floor(dur / 60)}m ${dur % 60}s`;
+  return `${Math.floor(dur / 3600)}h ${Math.floor((dur % 3600) / 60)}m`;
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0B';
+  const units = ['B', 'K', 'M', 'G', 'T'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / Math.pow(1024, i)).toFixed(1)}${units[i]}`;
+}
+
+function formatPercent(val) {
+  if (val == null) return '-';
+  return `${val.toFixed(1)}%`;
+}
+
+function formatUptime(seconds) {
+  if (!seconds || seconds < 0) return '-';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+// ─── ANSI Color Helpers ────────────────────────────────────────────────────
+
+const _B = '\x1b[1m';
+const _D = '\x1b[2m';
+const _R = '\x1b[0m';
+const _BLK = '\x1b[30m';
+const _RED = '\x1b[31m';
+const _GRN = '\x1b[32m';
+const _YLW = '\x1b[33m';
+const _BLU = '\x1b[34m';
+const _MAG = '\x1b[35m';
+const _CYN = '\x1b[36m';
+const _WHT = '\x1b[37m';
+
+function bold(s) { return `${_B}${s}${_R}`; }
+function dim(s) { return `${_D}${s}${_R}`; }
+function green(s) { return `${_GRN}${s}${_R}`; }
+function red(s) { return `${_RED}${s}${_R}`; }
+function yellow(s) { return `${_YLW}${s}${_R}`; }
+function cyan(s) { return `${_CYN}${s}${_R}`; }
+function magenta(s) { return `${_MAG}${s}${_R}`; }
+function blue(s) { return `${_BLU}${s}${_R}`; }
+function reset(s) { return `${_R}${s}`; }
+
+function statusColor(status) {
+  switch (status) {
+    case 'active': case 'done': case 'running': return _GRN;
+    case 'idle': case 'pending': case 'stopped': return _YLW;
+    case 'busy': return _CYN;
+    case 'failed-review': case 'failed-test': case 'failed': case 'blocked': return _RED;
+    default: return '';
+  }
+}
+
+function activityTypeColor(type) {
+  if (!type) return dim('');
+  if (type.includes('pass') || type.includes('approved') || type.includes('done')) return _GRN;
+  if (type.includes('fail') || type.includes('denied') || type.includes('error')) return _RED;
+  if (type.includes('request') || type.includes('pending')) return _YLW;
+  if (type.includes('assigned') || type.includes('spawn') || type.includes('created')) return _CYN;
+  return '';
+}
+
+function statusDot(status) {
+  const c = statusColor(status);
+  if (!c) return '○';
+  return `${c}●${_R}`;
+}
+
+// ─── System Resource Sampling ──────────────────────────────────────────────
+
+function getLoadAverage() {
+  try {
+    const [one, five, fifteen] = os.loadavg();
+    return { one, five, fifteen };
+  } catch { return null; }
+}
+
+function getMemoryInfo() {
+  try {
+    const total = os.totalmem();
+    const free = os.freemem();
+    return { total, used: total - free, percentage: total > 0 ? ((total - free) / total) * 100 : 0 };
+  } catch { return null; }
+}
+
+function getDiskInfo(dirPath) {
+  try {
+    const s = fs.statfsSync(dirPath);
+    const total = s.blocks * s.bsize;
+    const free = s.bfree * s.bsize;
+    return { total, used: total - free, percentage: total > 0 ? ((total - free) / total) * 100 : 0 };
+  } catch { return null; }
+}
+
+/** Sample CPU % by reading os.cpus() twice ~200ms apart for an accurate delta. */
+async function sampleCpu() {
+  try {
+    const cpus1 = os.cpus();
+    await new Promise(r => setTimeout(r, 200));
+    const cpus2 = os.cpus();
+    let idleDelta = 0, totalDelta = 0;
+    for (let i = 0; i < cpus1.length; i++) {
+      const t1 = cpus1[i].times, t2 = cpus2[i].times;
+      idleDelta += t2.idle - t1.idle;
+      totalDelta +=
+        (t2.user + t2.nice + t2.sys + t2.idle + t2.irq) -
+        (t1.user + t1.nice + t1.sys + t1.idle + t1.irq);
+    }
+    return totalDelta > 0 ? ((totalDelta - idleDelta) / totalDelta) * 100 : 0;
+  } catch { return null; }
+}
+
+function getResourceMeterColor(pct) {
+  if (pct == null) return '';
+  if (pct >= 85) return _RED;
+  if (pct >= 60) return _YLW;
+  return _GRN;
+}
+
+// ─── Width-Aware Layout ────────────────────────────────────────────────────
+
+function getTermWidth() {
+  return process.stdout.columns || 120;
+}
+
+/** Build a full-width horizontal line segment (section divider). */
+function sectionDivider(label, cols) {
+  const labelStr = label ? `── ${label} ──` : '';
+  const sepLen = Math.max(0, cols - labelStr.length - 2);
+  if (sepLen <= 0) return `  ${dim('─'.repeat(Math.max(2, cols - 2)))}`;
+  return `  ${bold(cyan(labelStr))}${dim('─'.repeat(sepLen))}`;
+}
+
+/** Proportional bar renderer using largest-remainder allocation. */
+function renderColoredBar(segments, width) {
+  const total = segments.reduce((s, seg) => s + seg.count, 0);
+  const inner = Math.max(4, width - 2); // inside the brackets
+  if (total === 0) return `${dim('[')}${dim('·'.repeat(inner))}${dim(']')}`;
+
+  // Allocate proportional widths via largest-remainder method
+  const allocs = segments
+    .filter(seg => seg.count > 0)
+    .map(seg => ({
+      color: seg.color || '',
+      raw: (seg.count / total) * inner,
+      floor: Math.floor((seg.count / total) * inner),
+    }));
+
+  let used = allocs.reduce((s, a) => s + a.floor, 0);
+  let remainder = inner - used;
+
+  // Distribute leftover slots to segments with highest fractional remainder
+  allocs.sort((a, b) => (b.raw - b.floor) - (a.raw - a.floor));
+  for (let i = 0; i < remainder && i < allocs.length; i++) allocs[i].floor++;
+
+  let bar = '';
+  for (const a of allocs) {
+    if (a.floor <= 0) continue;
+    bar += a.color + '█'.repeat(a.floor) + _R;
+  }
+
+  // If bar is shorter than inner, pad with dim dots
+  if (bar.replace(/\x1b\[[0-9;]*m/g, '').length < inner) {
+    const visible = bar.replace(/\x1b\[[0-9;]*m/g, '').length;
+    bar += dim('░'.repeat(Math.max(0, inner - visible)));
+  }
+
+  return `${dim('[')}${bar}${dim(']')}`;
+}
+
+/** Render a resource meter (CPU/RAM/Disk) with color threshold. */
+function renderResourceBar(pct, width) {
+  const inner = Math.max(4, width - 2);
+  if (pct == null) return dim('[') + dim('·'.repeat(inner)) + dim(']');
+  const fill = Math.max(0, Math.min(inner, Math.round((pct / 100) * inner)));
+  const empty = inner - fill;
+  const color = getResourceMeterColor(pct);
+  return `${dim('[')}${color}${'█'.repeat(fill)}${_R}${dim('░'.repeat(empty))}${dim(']')}`;
+}
+
+// ─── Dashboard Builder ─────────────────────────────────────────────────────
+
+/** Build the full-width htop-style dashboard string from an IPC status object. */
+function buildDashboard(status, systemStats) {
+  const lines = [];
+  const cols = getTermWidth();
+  const isNarrow = cols < 80;
+  const barW = Math.max(10, cols - 8); // usable width for bars
+
+  // ─── Header ──────────────────────────────────────────────────
+  const hdrText = ` Pi CoreAI — Live Dashboard `;
+  const hdrPadL = Math.floor((cols - 4 - hdrText.length) / 2);
+  const hdrPadR = cols - 4 - hdrText.length - hdrPadL;
+  lines.push(`╔${'═'.repeat(cols - 2)}╗`);
+  lines.push(`║${' '.repeat(hdrPadL)}${bold(cyan(hdrText.trim()))}${' '.repeat(hdrPadR)}║`);
+  lines.push(`╚${'═'.repeat(cols - 2)}╝`);
+  lines.push('');
+
+  // ─── Daemon Status + System Load (merged one line) ───────────
+  const daemonOK = !!status.daemon?.running;
+  const icon = daemonOK ? green('●') : red('●');
+  const statusLabel = daemonOK ? green('Running') : red('Stopped');
+  const uptimeSecs = daemonOK && status.daemon.startedAt
+    ? Math.floor((Date.now() - status.daemon.startedAt) / 1000) : 0;
+  const pidStr = status.daemon?.pid ? `PID ${status.daemon.pid}` : '-';
+  const upStr = uptimeSecs > 0 ? `Uptime ${formatUptime(uptimeSecs)}` : '';
+  const daemonLeft = `  ${icon} ${bold('Daemon')} ${statusLabel}  │ ${pidStr}  ${upStr}`;
+
+  // System load suffix (right-aligned)
+  let sysRight = '';
+  if (systemStats) {
+    const parts = [];
+    if (systemStats.cpuPercent != null)
+      parts.push(`${bold('CPU')} ${renderResourceBar(systemStats.cpuPercent, 10)} ${bold(formatPercent(systemStats.cpuPercent))}`);
+    if (systemStats.memory)
+      parts.push(`${bold('RAM')} ${renderResourceBar(systemStats.memory.percentage, 10)} ${bold(formatPercent(systemStats.memory.percentage))} ${dim(`${formatBytes(systemStats.memory.used)}/${formatBytes(systemStats.memory.total)}`)}`);
+    if (systemStats.disk)
+      parts.push(`${bold('DSK')} ${renderResourceBar(systemStats.disk.percentage, 10)} ${bold(formatPercent(systemStats.disk.percentage))} ${dim(`${formatBytes(systemStats.disk.used)}/${formatBytes(systemStats.disk.total)}`)}`);
+    if (systemStats.loadAvg)
+      parts.push(`${dim('Load')} ${bold(formatPercent(systemStats.loadAvg.one))} ${formatPercent(systemStats.loadAvg.five)} ${formatPercent(systemStats.loadAvg.fifteen)} ${dim('1/5/15m')}`);
+    sysRight = parts.join('  ');
+  }
+
+  if (sysRight) {
+    const gap = Math.max(2, cols - stripAnsi(daemonLeft).length - stripAnsi(sysRight).length - 2);
+    lines.push(`${daemonLeft}${' '.repeat(gap)}${sysRight}`);
+  } else {
+    lines.push(daemonLeft);
+  }
+
+  if (daemonOK && status.daemon?.socketPath) {
+    const sock = status.daemon.socketPath;
+    lines.push(`  ${dim('Socket')} ${dim(sock.length > cols - 14 ? '…' + sock.slice(-cols + 17) : sock)}`);
+  }
+  lines.push('');
+
+  // ─── Agent Hierarchy (full org chart) ────────────────────────
+  lines.push(sectionDivider('Agent Hierarchy', cols));
+  if (status.orgChart?.kernel) {
+    const kSessionCount = status.orgChart.kernel.sessionCount;
+    const kStatus = status.kernel?.status || 'active';
+    lines.push(`  ${bold(cyan('Kernel'))} ${statusDot(kStatus)}  ${bold(kSessionCount)}/3 ${dim('sessions')}  ${dim(status.kernel?.id?.slice(-12) || '')}`);
+
+    for (const child of status.orgChart.children || []) {
+      const cType = (child.type || 'AGENT').toUpperCase();
+      const cColor = child.type === 'pm' ? _YLW : (child.type === 'worker' ? _BLU : '');
+      const cLabel = cColor ? `${cColor}${bold(cType)}${_R}` : bold(cType);
+      const cIndent = '  ';
+      const cConnector = isNarrow ? '├ ' : '├─';
+      lines.push(`  ${cIndent}${cConnector} ${cLabel} ${statusDot(child.status)}  ${bold(child.sessionCount)}/3 ${dim('sessions')}  ${dim(child.status || '')}  ${dim(child.id?.slice(-12) || '')}`);
+
+      for (const gc of child.children || []) {
+        const gType = (gc.type || 'AGENT').toUpperCase();
+        const gColor = gc.type === 'pm' ? _YLW : (gc.type === 'worker' ? _BLU : '');
+        const gLabel = gColor ? `${gColor}${gType}${_R}` : gType;
+        const gIndent = isNarrow ? '    ' : '  │ ';
+        const gConnector = isNarrow ? '├ ' : '├─';
+        lines.push(`  ${gIndent}${gConnector} ${gLabel} ${statusDot(gc.status)}  ${bold(gc.sessionCount)}/3 ${dim('sessions')}  ${dim(gc.status || '')}  ${dim(gc.id?.slice(-12) || '')}`);
+      }
+    }
+  } else {
+    lines.push(`  ${dim('No agent hierarchy data')}`);
+  }
+  lines.push('');
+
+  // ─── Tasks ───────────────────────────────────────────────────
+  const t = status.tasks || {};
+  lines.push(sectionDivider('Tasks', cols));
+  const taskSegs = [
+    { count: t.pending || 0, color: _YLW },
+    { count: t.inProgress || 0, color: _CYN },
+    { count: t.review || 0, color: _MAG },
+    { count: t.test || 0, color: _BLU },
+    { count: t.done || 0, color: _GRN },
+    { count: t.failed || 0, color: _RED },
+  ];
+  lines.push(`  ${renderColoredBar(taskSegs, barW)}`);
+  lines.push(`  ${yellow(t.pending || 0)} ${dim('pending')}  ${cyan(t.inProgress || 0)} ${dim('in-progress')}  ${magenta(t.review || 0)} ${dim('review')}  ${blue(t.test || 0)} ${dim('test')}  ${green(t.done || 0)} ${dim('done')}  ${red(t.failed || 0)} ${dim('failed')}`);
+  lines.push('');
+
+  // ─── Sessions ────────────────────────────────────────────────
+  lines.push(sectionDivider('Sessions', cols));
+  const sTotal = status.sessions?.total || 0;
+  const sActive = status.sessions?.active || 0;
+  lines.push(`  ${dim('Total')} ${bold(String(sTotal))}  │  ${statusDot(sActive > 0 ? 'active' : 'idle')} ${bold(String(sActive))} ${dim('Active')}`);
+  if (status.recentSessions?.length) {
+    for (const s of status.recentSessions.slice(0, isNarrow ? 3 : 6)) {
+      const sIcon = !s.ended_at ? green('●') : dim('✓');
+      let sLine = `  ${sIcon} ${bold((s.id || '').slice(-16))}`;
+      sLine += `  ${dim('a:')} ${(s.agent_id || '?').slice(-18)}`;
+      sLine += `  ${dim('s:')} ${s.stage || '?'}`;
+      const sDur = formatDuration(s.started_at, s.ended_at);
+      if (sDur !== '-') sLine += `  ${dim(sDur)}`;
+      const maxLen = cols - 6;
+      if (sLine.replace(/\x1b\[[0-9;]*m/g, '').length > maxLen) {
+        sLine = stripAnsi(sLine).slice(0, maxLen - 3) + dim('…');
+      }
+      lines.push(sLine);
+    }
+  } else {
+    lines.push(`  ${dim('No sessions')}`);
+  }
+  lines.push('');
+
+  // ─── Activity Feed ───────────────────────────────────────────
+  lines.push(sectionDivider('Activity Feed', cols));
+  if (status.activityFeed?.length) {
+    const feedLimit = isNarrow ? 4 : 8;
+    for (const a of status.activityFeed.slice(0, feedLimit)) {
+      const timeStr = a.time ? new Date(a.time).toLocaleTimeString() : '';
+      const typeColor = activityTypeColor(a.type);
+      const aMsg = (a.message || '');
+      const prefix = `  ${dim(timeStr)}  ${typeColor ? `${typeColor}[${a.type}]${_R}` : `[${a.type}]`}`;
+      const prefixLen = stripAnsi(prefix).length;
+      const maxMsgLen = Math.max(10, cols - prefixLen - 3);
+      const clippedMsg = aMsg.length > maxMsgLen ? aMsg.slice(0, maxMsgLen - 3) + '…' : aMsg;
+      lines.push(`${prefix} ${clippedMsg}`);
+    }
+  } else {
+    lines.push(`  ${dim('No recent activity')}`);
+  }
+  lines.push('');
+
+  // ─── Pending Approvals (prominent warning block) ─────────────
+  if (status.pendingApprovals > 0) {
+    lines.push(sectionDivider(yellow('⚠ Pending Approvals'), cols));
+    lines.push(`  ${yellow(`● ${status.pendingApprovals} approval(s) awaiting Kernel decision`)}`);
+    lines.push(`  ${dim('Approve:')} ${bold('cai approve <id>')}  ${dim('Deny:')} ${bold('cai deny <id>')}`);
+    lines.push('');
+  }
+
+  // ─── University ──────────────────────────────────────────────
+  lines.push(sectionDivider('University', cols));
+  lines.push(`  ${dim('Skills')} ${bold(String(status.university?.skills || 0))}  │  ${dim('Research')} ${bold(String(status.university?.researchEntries || 0))}  │  ${dim('Knowledge Base')} ${bold(String((status.university?.skills || 0) + (status.university?.researchEntries || 0)))}`);
+  lines.push('');
+
+  // ─── Footer ──────────────────────────────────────────────────
+  const footerNow = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const footerSep = dim('─'.repeat(Math.max(2, cols - 4)));
+  const footerText = `Last updated: ${footerNow}  │  Press ${bold('q')} to quit  │  Ctrl+C to exit`;
+  lines.push(`  ${footerSep}`);
+  lines.push(`  ${dim(footerText)}`);
+
+  return lines.join('\n');
+}
+
+function stripAnsi(str) {
+  return str.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+async function cmdStatus(options = {}) {
+  // ─── Static mode (--once or non-TTY) ──────────────────────────
+  if (options.once || !process.stdout.isTTY) {
+    try {
+      const [status, cpuPercent] = await Promise.all([
+        sendIpcRequest('status'),
+        sampleCpu(),
+      ]);
+      const stats = {
+        loadAvg: getLoadAverage(),
+        memory: getMemoryInfo(),
+        disk: getDiskInfo(STATE_DIR),
+        cpuPercent,
+      };
+      console.log(buildDashboard(status, stats));
+    } catch (err) {
+      if (err.message.includes('Daemon not running')) {
+        console.log('Daemon not running. Use `cai start` to start it.');
+        return;
+      }
+      console.error('Error:', err.message);
+    }
+    return;
+  }
+
+  // ─── Live TUI mode ───────────────────────────────────────────
+  let running = true;
+  const stdin = process.stdin;
+  const wasRaw = stdin.isRaw;
+  let sigwinch = false;
+
+  try {
+    if (stdin.isTTY && stdin.setRawMode) stdin.setRawMode(true);
+    stdin.resume();
+  } catch {}
+
+  const onData = (chunk) => {
+    const key = chunk.toString();
+    if (key === 'q' || key === 'Q') {
+      leave();
+      return;
+    }
+    if (key === '\u0003') {
+      leave();
+      process.exit(0);
+    }
+  };
+  stdin.on('data', onData);
+
+  // SIGWINCH: signal the loop to pick up new terminal dimensions
+  const onResize = () => { sigwinch = true; };
+  process.on('SIGWINCH', onResize);
+
+  // Switch to alternate screen buffer
+  process.stdout.write('\x1b[?1049h');   // enter alt buffer
+  process.stdout.write('\x1b[?25l');     // hide cursor
+
+  const leave = () => {
+    running = false;
+    try {
+      if (stdin.isTTY && stdin.setRawMode) stdin.setRawMode(wasRaw || false);
+      stdin.pause();
+    } catch {}
+    stdin.removeListener('data', onData);
+    process.removeListener('SIGWINCH', onResize);
+    process.stdout.write('\x1b[?25h');   // show cursor
+    process.stdout.write('\x1b[?1049l'); // exit alt buffer
+  };
+
+  process.on('SIGINT', () => { leave(); process.exit(0); });
+  process.on('SIGTERM', () => { leave(); process.exit(0); });
+
+  while (running) {
+    if (sigwinch) {
+      sigwinch = false;
+      // Re-read terminal dimensions on next draw
+    }
+    try {
+      const [status, cpuPercent] = await Promise.all([
+        sendIpcRequest('status'),
+        sampleCpu(),
+      ]);
+      const stats = {
+        loadAvg: getLoadAverage(),
+        memory: getMemoryInfo(),
+        disk: getDiskInfo(STATE_DIR),
+        cpuPercent,
+      };
+      const output = buildDashboard(status, stats);
+      process.stdout.write('\x1b[H');  // cursor home, no clear — we overwrite
+      // Clear from cursor to end of screen, then write new content
+      process.stdout.write('\x1b[J');
+      process.stdout.write(output + '\n');
+    } catch (err) {
+      process.stdout.write('\x1b[2J\x1b[H');
+      if (err.message.includes('Daemon not running')) {
+        process.stdout.write('Daemon not running. Use `cai start` to start it.\n');
+        process.stdout.write(`${dim('Press q to exit')}\n`);
+      } else {
+        process.stdout.write(`Error: ${err.message}\n`);
+        process.stdout.write(`${dim('Press q to exit')}\n`);
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+
+  leave();
+}
+
+async function cmdSessions(options = {}) {
+  try {
+    if (options.id) {
+      const detail = await sendIpcRequest('sessions.detail', { id: options.id });
+      if (!detail) { console.log('Session not found.'); return; }
+      console.log('Session:', detail.session.id);
+      console.log(`  Agent: ${detail.agent?.type || '?'} (${detail.session.agent_id})`);
+      console.log(`  Stage: ${detail.session.stage}`);
+      console.log(`  Started: ${formatTimestamp(detail.session.started_at)}`);
+      console.log(`  Ended: ${detail.session.ended_at ? formatTimestamp(detail.session.ended_at) : 'Active'}`);
+      if (detail.task) console.log(`  Task: ${detail.task.title} [${detail.task.status}]`);
+      console.log(`\n  Activities (${detail.activities.length}):`);
+      for (const a of detail.activities) {
+        console.log(`    [${a.type}] ${a.message}`);
+      }
+    } else if (options.log && options.id) {
+      const log = await sendIpcRequest('sessions.log', { id: options.id });
+      if (!log) { console.log('Session not found.'); return; }
+      for (const entry of log) {
+        console.log(`[${formatTimestamp(entry.timestamp)}] ${entry.type}: ${entry.message}`);
+      }
+    } else {
+      const sessions = await sendIpcRequest('sessions.list', options);
+      if (!sessions || sessions.length === 0) {
+        console.log('No sessions found.');
+        return;
+      }
+      console.log(`${sessions.length} session(s):\n`);
+      for (const s of sessions) {
+        const icon = !s.ended_at ? '●' : '✓';
+        console.log(`  ${icon} ${s.id.slice(-16)}  agent: ${s.agent_id.slice(-12)}  stage: ${s.stage}  ${formatDuration(s.started_at, s.ended_at)}`);
+      }
+      console.log('\nUse --id <session-id> for details or --log <session-id> for activity log');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdUniversity(options = {}) {
+  try {
+    if (options.run) {
+      console.log('Running University analysis...');
+      const result = await sendIpcRequest('university.run');
+      console.log(`Research collected: ${result.researchCollected}`);
+      console.log(`Skills created: ${result.skillsCreated}`);
+      console.log(`Total skills: ${result.totalSkills}`);
+      return;
+    }
+
+    const status = await sendIpcRequest('university.status');
+    console.log('╔══════════════════════════════════════╗');
+    console.log('║     Pi CoreAI — University           ║');
+    console.log('╚══════════════════════════════════════╝');
+    console.log('');
+    console.log(`Research entries: ${status.researchEntries}`);
+    console.log(`Failure-derived skills: ${status.failureDerived}`);
+    console.log(`Total skills: ${status.totalSkills}`);
+    console.log('');
+    console.log('Skills:');
+    for (const s of status.skills || []) {
+      console.log(`  • ${s.topic} (${s.source})`);
+    }
+    console.log('');
+    console.log('Use --run to trigger analysis on completed sessions');
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdCompact(options = {}) {
+  try {
+    const dryRun = options.dryRun || false;
+    console.log(dryRun ? 'Dry-run compact preview...' : 'Running compact...');
+    const result = await sendIpcRequest(dryRun ? 'compact.dry-run' : 'compact.run', options);
+    console.log(`Sessions archived: ${result.sessionsArchived}`);
+    console.log(`Skills deduplicated: ${result.skillsDeduplicated}`);
+    console.log(`Agents pruned: ${result.agentsPruned}`);
+    if (result.details?.length > 0) {
+      console.log('\nDetails:');
+      for (const d of result.details) console.log(`  • ${d}`);
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdAgents() {
+  try {
+    const tree = await sendIpcRequest('agents.tree');
+    if (!tree.kernel) { console.log('No agents found.'); return; }
+
+    console.log('Agent Hierarchy:\n');
+    console.log(`  Kernel: ${tree.kernel.id.slice(-16)}  sessions: ${tree.kernel.sessions?.length || 0}/3`);
+
+    function printChildren(children, indent = '  ') {
+      for (const child of children) {
+        const sid = child.id.slice(-12);
+        const active = child.sessions?.filter(s => !s.ended_at).length || 0;
+        console.log(`${indent}├─ ${child.type.toUpperCase()}: ${sid}  sessions: ${active}/${child.session_capacity || 3}  [${child.status}]`);
+        if (child.children?.length > 0) printChildren(child.children, indent + '│  ');
+      }
+    }
+
+    printChildren(tree.children);
+    console.log('\nUse `cai sessions --agent <id>` to see sessions for an agent');
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdGoalAdd(description) {
+  if (!description) { console.log('Usage: cai goal add "<description>"'); return; }
+  try {
+    const result = await sendIpcRequest('goal.add', { description });
+    if (result.error) { console.error('Error:', result.error); return; }
+    console.log(`Goal created: ${result.goal.id.slice(-16)}`);
+    console.log(`  "${result.goal.description}"`);
+    const tasks = await sendIpcRequest('tasks.list', { goalId: result.goal.id });
+    console.log(`  Tasks: ${tasks?.length || 0} created`);
+    for (const t of tasks || []) console.log(`    • ${t.title} [${t.status}]`);
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdGoalList() {
+  try {
+    const goals = await sendIpcRequest('goal.list');
+    if (!goals || goals.length === 0) { console.log('No goals found.'); return; }
+    console.log(`${goals.length} goal(s):\n`);
+    for (const g of goals) {
+      const tasks = g.tasks || [];
+      const done = tasks.filter(t => t.status === 'done').length;
+      console.log(`  ${g.status === 'active' ? '●' : '✓'} ${g.id.slice(-16)}  "${g.description}"`);
+      console.log(`    Tasks: ${done}/${tasks.length} done`);
+      for (const t of tasks) {
+        const icon = t.status === 'done' ? '✓' : t.status === 'in-progress' ? '→' : t.status === 'pending' ? '·' : '✗';
+        console.log(`      ${icon} ${t.title} [${t.status}]`);
+      }
+      console.log('');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdApprove(id) {
+  if (!id) { console.log('Usage: cai approve <spawn-request-id>'); return; }
+  console.log(`Approving spawn request ${id}...`);
+  try {
+    const result = await sendIpcRequest('approve', { id });
+    if (result.error) { console.error('Error:', result.error); return; }
+    console.log('Approved. Child agent created:', result.childAgentId?.slice(-16) || 'N/A');
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdDeny(id) {
+  if (!id) { console.log('Usage: cai deny <spawn-request-id>'); return; }
+  try {
+    const result = await sendIpcRequest('deny', { id });
+    if (result.error) { console.error('Error:', result.error); return; }
+    console.log('Denied.');
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdGoto(query) {
+  try {
+    const result = await sendIpcRequest('tasks.search', { query: query || '' });
+    if (!result || !result.results || result.results.length === 0) {
+      if (query) console.log(`No tasks match "${query}".`);
+      else console.log('No tasks found.');
+      return;
+    }
+
+    console.log(bold(cyan(`╔${'═'.repeat(Math.min(78, process.stdout.columns - 2))}╗`)));
+    console.log(bold(cyan(`║${' '.repeat(4)}Pi CoreAI — Task Search: ${result.total} result(s) for "${query || 'all'}"`)));
+    console.log(bold(cyan(`╚${'═'.repeat(Math.min(78, process.stdout.columns - 2))}╝`)));
+    console.log('');
+
+    for (let i = 0; i < result.results.length; i++) {
+      const r = result.results[i];
+      const t = r.task;
+      const s = r.session;
+      const g = r.goal;
+      const statusIcon = statusDot(t.status);
+      const statusLabel = t.status;
+
+      console.log(`  ${bold(String(i + 1))}. ${statusIcon} ${bold(t.title)}`);
+      console.log(`     ${dim('Task:')} ${t.id}`);
+      console.log(`     ${dim('Status:')} ${statusLabel}`);
+      if (g) console.log(`     ${dim('Goal:')} ${g.description}`);
+      if (s) {
+        const sDur = formatDuration(s.started_at, s.ended_at);
+        console.log(`     ${dim('Session:')} ${s.id}  ${dim('stage:')} ${s.stage}  ${dim('dur:')} ${sDur}`);
+        if (s.transcript_path) console.log(`     ${dim('Transcript:')} ${s.transcript_path}`);
+      }
+
+      // Show related activities (up to 3)
+      if (r.activities && r.activities.length > 0) {
+        const acts = r.activities.slice(-3);
+        for (const a of acts) {
+          const tColor = activityTypeColor(a.type);
+          const ts = new Date(a.timestamp).toLocaleTimeString();
+          const actColor = tColor ? `${tColor}[${a.type}]${_R}` : `[${a.type}]`;
+          const aMsg = (a.message || '').length > 60 ? (a.message || '').slice(0, 57) + '...' : (a.message || '');
+          console.log(`     ${dim(ts)}  ${actColor} ${dim(aMsg)}`);
+        }
+      }
+
+      if (s && s.transcript_path) {
+        console.log(`     ${green('→')} ${dim('Open transcript:')} ${bold(s.transcript_path)}`);
+      }
+      console.log('');
+    }
+
+    // Summary footer
+    console.log(`  ${dim('─'.repeat(Math.min(76, process.stdout.columns - 4)))}`);
+    console.log(`  ${dim(`${result.total} task(s) | ${result.results.filter(r => r.task.status === 'in-progress').length} active | ${result.results.filter(r => r.task.status === 'done').length} done`)}`);
+    if (result.results.some(r => r.session?.transcript_path)) {
+      console.log(`  ${dim('Use the transcript path above to jump directly to a task in Pi.')}`);
+    }
+
+  } catch (err) {
+    if (err.message.includes('Daemon not running')) {
+      console.log('Daemon not running. Use `cai start` to start it.');
+      return;
+    }
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdSpawnRequests() {
+  try {
+    const requests = await sendIpcRequest('spawn_requests.list');
+    if (!requests || requests.length === 0) { console.log('No spawn requests.'); return; }
+    console.log('Pending spawn requests:\n');
+    for (const r of requests) {
+      console.log(`  ${r.id.slice(-16)}  PM: ${r.requesting_pm_id.slice(-12)}  → ${r.proposed_child_type}`);
+      console.log(`    Reason: ${r.reason}`);
+      console.log(`    Status: ${r.status}`);
+      if (r.status === 'pending') console.log(`    Approve: cai approve ${r.id}  |  Deny: cai deny ${r.id}`);
+      console.log('');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdLogs(options = {}) {
+  const lines = options.lines || 50;
+  try {
+    const result = await sendIpcRequest('logs', { lines, follow: options.follow });
+    for (const entry of result.entries || []) console.log(entry);
+    if (options.follow) {
+      console.log(`\nFollowing logs... (${result.totalLines || 0} total lines)`);
+      // Poll for new entries
+      let lastCount = result.totalLines || 0;
+      const interval = setInterval(async () => {
+        try {
+          const update = await sendIpcRequest('logs', { lines: 100 });
+          if ((update.totalLines || 0) > lastCount) {
+            for (const entry of (update.entries || []).slice(-(update.totalLines - lastCount))) console.log(entry);
+            lastCount = update.totalLines;
+          }
+        } catch {}
+      }, 2000);
+      process.on('SIGINT', () => { clearInterval(interval); process.exit(0); });
+    }
+  } catch (err) {
+    // Fallback to direct file read
+    if (fs.existsSync(LOG_FILE)) {
+      const content = fs.readFileSync(LOG_FILE, 'utf-8');
+      const allLines = content.trim().split('\n');
+      const tail = allLines.slice(-lines);
+      for (const l of tail) console.log(l);
+      if (options.follow) {
+        let lastCount = allLines.length;
+        console.log(`\nFollowing logs (${lastCount} total)...`);
+        setInterval(() => {
+          try {
+            const content = fs.readFileSync(LOG_FILE, 'utf-8');
+            const lines = content.trim().split('\n');
+            if (lines.length > lastCount) {
+              for (const l of lines.slice(lastCount)) console.log(l);
+              lastCount = lines.length;
+            }
+          } catch {}
+        }, 2000);
+      }
+    } else {
+      console.log('No log file found.');
+    }
+  }
+}
+
+async function cmdConfig(options = {}) {
+  try {
+    if (options.key && options.value !== undefined) {
+      const result = await sendIpcRequest('config.set', { key: options.key, value: options.value });
+      if (result.success) console.log(`Config ${options.key} set to ${JSON.stringify(options.value)}`);
+      else console.error('Failed to set config');
+    } else {
+      const config = await sendIpcRequest('config.get');
+      console.log('CoreAI Configuration:\n');
+      for (const [key, val] of Object.entries(config)) {
+        console.log(`  ${key}: ${JSON.stringify(val)}`);
+      }
+      console.log('\nUse: cai config set <key> <value>');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdInit() {
+  console.log('Initializing Pi CoreAI...\n');
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  console.log(`✓ State directory: ${STATE_DIR}`);
+
+  // Check if daemon script exists
+  if (fs.existsSync(SERVICE_SCRIPT)) {
+    console.log(`✓ Service script: ${SERVICE_SCRIPT}`);
+  } else {
+    console.log(`⚠ Service script not found at ${SERVICE_SCRIPT}`);
+  }
+
+  // Try to register the systemd service
+  const serviceDir = path.join(HOME, '.config', 'systemd', 'user');
+  try {
+    fs.mkdirSync(serviceDir, { recursive: true });
+    if (fs.existsSync(SERVICE_FILE)) {
+      const serviceContent = fs.readFileSync(SERVICE_FILE, 'utf-8')
+        .replace(/\/path\/to\/kernel-daemon\.mjs/g, SERVICE_SCRIPT);
+      fs.writeFileSync(path.join(serviceDir, 'coreai.service'), serviceContent);
+      console.log('✓ Service file installed for systemd');
+      console.log('  Run: systemctl --user daemon-reload');
+      console.log('  Run: systemctl --user enable coreai');
+    }
+  } catch {}
+
+  console.log('');
+  console.log('CoreAI initialized. Start the service with: cai start');
+  console.log('Or via systemd: systemctl --user start coreai');
+  console.log('');
+  console.log('Inside Pi, use /autopilot to adopt a session.');
+}
+
+// ─── Main ───────────────────────────────────────────────────────────────────
+
+const args = process.argv.slice(2);
+const cmdName = args[0] || 'status';
+
+async function main() {
+  switch (cmdName) {
+    case 'status':
+    case 'st': {
+      const flags = {};
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--once' || args[i] === '-1') flags.once = true;
+      }
+      await cmdStatus(flags);
+      break;
+    }
+
+    case 'sessions':
+    case 'session': {
+      const flags = {};
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--id') flags.id = args[++i];
+        else if (args[i] === '--agent') flags.agentId = args[++i];
+        else if (args[i] === '--stage') flags.stage = args[++i];
+        else if (args[i] === '--log') flags.log = true;
+        else if (args[i] === '--active') flags.active = true;
+      }
+      if (flags.log && !flags.id) { console.log('Usage: cai sessions --log <session-id>'); return; }
+      await cmdSessions(flags);
+      break;
+    }
+
+    case 'university':
+    case 'uni':
+    case 'u': {
+      const run = args[1] === '--run' || args[1] === 'run';
+      await cmdUniversity({ run });
+      break;
+    }
+
+    case 'compact':
+    case 'c': {
+      const flags = { olderThan: 7 * 24 * 60 * 60 * 1000, dryRun: false };
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--dry-run') flags.dryRun = true;
+        else if (args[i] === '--older-than') flags.olderThan = parseInt(args[++i]) * 24 * 60 * 60 * 1000;
+      }
+      await cmdCompact(flags);
+      break;
+    }
+
+    case 'agents':
+    case 'agent':
+    case 'a':
+      await cmdAgents();
+      break;
+
+    case 'goal':
+      if (args[1] === 'add' && args[2]) await cmdGoalAdd(args.slice(2).join(' '));
+      else if (args[1] === 'list') await cmdGoalList();
+      else console.log('Usage: cai goal add "<description>" | cai goal list');
+      break;
+
+    case 'goto':
+    case 'go':
+      await cmdGoto(args.slice(1).join(' '));
+      break;
+
+    case 'approve':
+      await cmdApprove(args[1]);
+      break;
+
+    case 'deny':
+      await cmdDeny(args[1]);
+      break;
+
+    case 'spawn-requests':
+    case 'requests':
+    case 'pending':
+      await cmdSpawnRequests();
+      break;
+
+    case 'start':
+    case 'stop':
+    case 'restart': {
+      const { spawnSync } = await import('node:child_process');
+      if (cmdName === 'restart') {
+        spawnSync(process.execPath, [SERVICE_SCRIPT, 'stop'], { stdio: 'inherit' });
+        await new Promise(r => setTimeout(r, 1000));
+        spawnSync(process.execPath, [SERVICE_SCRIPT, 'start'], { stdio: 'inherit' });
+      } else {
+        spawnSync(process.execPath, [SERVICE_SCRIPT, cmdName], { stdio: 'inherit' });
+      }
+      break;
+    }
+
+    case 'logs':
+    case 'log': {
+      const flags = { lines: 50, follow: false };
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--follow' || args[i] === '-f') flags.follow = true;
+        else if (!isNaN(parseInt(args[i]))) flags.lines = parseInt(args[i]);
+      }
+      await cmdLogs(flags);
+      break;
+    }
+
+    case 'config':
+      if (args[1] === 'set' && args[2] && args[3] !== undefined) {
+        let val = args.slice(3).join(' ');
+        try { val = JSON.parse(val); } catch {}
+        await cmdConfig({ key: args[2], value: val });
+      } else {
+        await cmdConfig({});
+      }
+      break;
+
+    case 'init':
+      await cmdInit();
+      break;
+
+    case '--help':
+    case '-h':
+    case 'help':
+      console.log(`
+Pi CoreAI — cai CLI
+
+Usage:
+  cai status              Live dashboard (auto-refresh, htop-style). Press q to quit
+  cai status --once        Static one-shot status output (for scripts/pipe)
+  cai sessions             List sessions (--id <id> for detail, --log <id> for activity log)
+  cai university           University summary (--run to trigger analysis)
+  cai compact              Archive old sessions, dedup skills, prune agents (--dry-run to preview)
+  cai agents               Show agent hierarchy tree
+  cai goal add "<desc>"    Create a new goal
+  cai goal list            List all goals with tasks
+  cai goto <query>          Search tasks by name + activity ("activityname|taskname" pipeline)
+  cai approve <id>         Approve a pending spawn request
+  cai deny <id>            Deny a pending spawn request
+  cai spawn-requests       List spawn requests
+  cai start                Start the daemon
+  cai stop                 Stop the daemon
+  cai restart              Restart the daemon
+  cai logs [--follow]      View daemon logs
+  cai config               View configuration
+  cai config set <k> <v>   Set a config value
+  cai init                 Initialize CoreAI
+      `);
+      break;
+
+    default:
+      console.log(`Unknown command: ${cmdName}`);
+      console.log('Run `cai --help` for usage.');
+      process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error('Error:', err.message);
+  process.exit(1);
+});

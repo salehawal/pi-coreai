@@ -1,0 +1,18 @@
+[Unit]
+Description=Pi CoreAI Kernel Agent Daemon
+Documentation=https://pi.dev
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/development/pi-coreai
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai
+ExecStart=/usr/bin/node %h/workspace/development/pi-coreai/service/coreai.mjs run
+ExecStop=/usr/bin/node %h/workspace/development/pi-coreai/service/coreai.mjs stop
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:%h/.pi/extensions/pi-coreai/daemon.log
+StandardError=append:%h/.pi/extensions/pi-coreai/daemon.log
+
+[Install]
+WantedBy=default.target

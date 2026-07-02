@@ -1,7 +1,7 @@
 {
   "name": "pi-coreai",
-  "version": "0.1.0",
-  "description": "A multi-agent orchestration system for Pi — Kernel Agent, Sessions, Activities, Tasks, Plans, and University for agent skill management.",
+  "version": "0.2.0",
+  "description": "Pi extension for autonomous agentic coding — Project→Activity→Task lifecycle, Manager/Worker hierarchy, no database (file-based).",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -14,7 +14,8 @@
   "pi": {
     "extensions": [
       "./extensions/index.ts"
-    ]
+    ],
+    "post-install": "node ./service/install-daemon.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -22,7 +23,7 @@
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
-  "dependencies": {
-    "better-sqlite3": "^12.11.1"
+  "devDependencies": {
+    "tsx": "^4.22.4"
   }
 }

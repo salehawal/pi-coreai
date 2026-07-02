@@ -1,26 +1,27 @@
 #!/usr/bin/env node
 /**
- * Pi CoreAI — cai CLI
+ * Pi CoreAI — cai CLI (v2)
  *
  * Communicates with the coreai daemon via Unix domain socket (JSON-RPC 2.0).
- * Thin client for all CoreAI operations.
  *
  * Commands:
- *   status           Live htop-style dashboard (via daemon IPC)
- *   sessions         List sessions (--id for detail, --log for activity log)
- *   university       University status & research (--run to trigger)
- *   compact          Archive old sessions, dedup skills, prune agents
- *   agents           Show agent hierarchy tree
- *   goal add <desc>  Create a new goal
- *   goal list        List all goals with tasks
- *   approve <id>     Approve a pending spawn request
- *   deny <id>        Deny a pending spawn request
- *   start            Start the coreai daemon
- *   stop             Stop the coreai daemon
- *   restart          Restart the coreai daemon
- *   logs [--follow]  View daemon logs
- *   config           View or set configuration
- *   init             Initialize CoreAI (install service + CLI)
+ *   status                  Live htop-style dashboard
+ *   goal "<text>"            Create a new Project (direct, no add subcommand)
+ *   projects                 Browse Projects (↑/↓ navigate, enter drill in)
+ *   activities               Tree/list view of Activities
+ *   sessions [--project <id>] List sessions
+ *   approve <id>             Approve a pending spawn request
+ *   deny <id>                Deny a pending spawn request
+ *   spawn-requests           List pending spawn requests
+ *   university               University status (--run to trigger)
+ *   compact                  Archive, dedup, prune (--dry-run to preview)
+ *   agents                   Show agent hierarchy tree
+ *   start                    Start the coreai daemon
+ *   stop                     Stop the coreai daemon
+ *   restart                  Restart the coreai daemon
+ *   logs [--follow]          View daemon logs
+ *   config                   View or set configuration
+ *   init                     Initialize CoreAI
  */
 
 import * as fs from 'node:fs';
@@ -34,9 +35,10 @@ const SOCKET_FILE = path.join(STATE_DIR, 'daemon.sock');
 const PID_FILE = path.join(STATE_DIR, 'daemon.pid');
 const STATUS_FILE = path.join(STATE_DIR, 'daemon.status.json');
 const LOG_FILE = path.join(STATE_DIR, 'daemon.log');
-const DB_FILE = path.join(STATE_DIR, 'coreai.db');
 const SERVICE_SCRIPT = new URL('../service/coreai.mjs', import.meta.url).pathname;
 const SERVICE_FILE = new URL('../service/coreai.service', import.meta.url).pathname;
+const COMPLETION_FILE = new URL('../completions/cai.bash', import.meta.url).pathname;
+const CLI_SCRIPT = new URL('./cai', import.meta.url).pathname;
 
 // ─── IPC Client ─────────────────────────────────────────────────────────────
 
@@ -118,18 +120,18 @@ function formatUptime(seconds) {
 }
 
 // ─── ANSI Color Helpers ────────────────────────────────────────────────────
+// Per plan §4: kernel=red, PM=blue, workers=green
+// Never use the literal word "worker" in status output.
 
 const _B = '\x1b[1m';
 const _D = '\x1b[2m';
 const _R = '\x1b[0m';
-const _BLK = '\x1b[30m';
 const _RED = '\x1b[31m';
 const _GRN = '\x1b[32m';
 const _YLW = '\x1b[33m';
 const _BLU = '\x1b[34m';
 const _MAG = '\x1b[35m';
 const _CYN = '\x1b[36m';
-const _WHT = '\x1b[37m';
 
 function bold(s) { return `${_B}${s}${_R}`; }
 function dim(s) { return `${_D}${s}${_R}`; }
@@ -137,9 +139,16 @@ function green(s) { return `${_GRN}${s}${_R}`; }
 function red(s) { return `${_RED}${s}${_R}`; }
 function yellow(s) { return `${_YLW}${s}${_R}`; }
 function cyan(s) { return `${_CYN}${s}${_R}`; }
-function magenta(s) { return `${_MAG}${s}${_R}`; }
 function blue(s) { return `${_BLU}${s}${_R}`; }
-function reset(s) { return `${_R}${s}`; }
+function magenta(s) { return `${_MAG}${s}${_R}`; }
+
+/** Color by agent role: kernel=red, pm=blue, worker=green */
+function agentRoleColor(role) {
+  if (role === 'kernel') return _RED;
+  if (role === 'pm') return _BLU;
+  if (role === 'worker') return _GRN;
+  return '';
+}
 
 function statusColor(status) {
   switch (status) {
@@ -151,11 +160,11 @@ function statusColor(status) {
   }
 }
 
-function activityTypeColor(type) {
+function eventColor(type) {
   if (!type) return dim('');
-  if (type.includes('pass') || type.includes('approved') || type.includes('done')) return _GRN;
+  if (type.includes('pass') || type.includes('approved') || type.includes('done') || type.includes('complete')) return _GRN;
   if (type.includes('fail') || type.includes('denied') || type.includes('error')) return _RED;
-  if (type.includes('request') || type.includes('pending')) return _YLW;
+  if (type.includes('request') || type.includes('pending') || type.includes('research')) return _YLW;
   if (type.includes('assigned') || type.includes('spawn') || type.includes('created')) return _CYN;
   return '';
 }
@@ -192,7 +201,6 @@ function getDiskInfo(dirPath) {
   } catch { return null; }
 }
 
-/** Sample CPU % by reading os.cpus() twice ~200ms apart for an accurate delta. */
 async function sampleCpu() {
   try {
     const cpus1 = os.cpus();
@@ -223,7 +231,10 @@ function getTermWidth() {
   return process.stdout.columns || 120;
 }
 
-/** Build a full-width horizontal line segment (section divider). */
+function stripAnsi(str) {
+  return str.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
 function sectionDivider(label, cols) {
   const labelStr = label ? `── ${label} ──` : '';
   const sepLen = Math.max(0, cols - labelStr.length - 2);
@@ -231,13 +242,11 @@ function sectionDivider(label, cols) {
   return `  ${bold(cyan(labelStr))}${dim('─'.repeat(sepLen))}`;
 }
 
-/** Proportional bar renderer using largest-remainder allocation. */
 function renderColoredBar(segments, width) {
   const total = segments.reduce((s, seg) => s + seg.count, 0);
-  const inner = Math.max(4, width - 2); // inside the brackets
+  const inner = Math.max(4, width - 2);
   if (total === 0) return `${dim('[')}${dim('·'.repeat(inner))}${dim(']')}`;
 
-  // Allocate proportional widths via largest-remainder method
   const allocs = segments
     .filter(seg => seg.count > 0)
     .map(seg => ({
@@ -248,8 +257,6 @@ function renderColoredBar(segments, width) {
 
   let used = allocs.reduce((s, a) => s + a.floor, 0);
   let remainder = inner - used;
-
-  // Distribute leftover slots to segments with highest fractional remainder
   allocs.sort((a, b) => (b.raw - b.floor) - (a.raw - a.floor));
   for (let i = 0; i < remainder && i < allocs.length; i++) allocs[i].floor++;
 
@@ -259,7 +266,6 @@ function renderColoredBar(segments, width) {
     bar += a.color + '█'.repeat(a.floor) + _R;
   }
 
-  // If bar is shorter than inner, pad with dim dots
   if (bar.replace(/\x1b\[[0-9;]*m/g, '').length < inner) {
     const visible = bar.replace(/\x1b\[[0-9;]*m/g, '').length;
     bar += dim('░'.repeat(Math.max(0, inner - visible)));
@@ -268,7 +274,6 @@ function renderColoredBar(segments, width) {
   return `${dim('[')}${bar}${dim(']')}`;
 }
 
-/** Render a resource meter (CPU/RAM/Disk) with color threshold. */
 function renderResourceBar(pct, width) {
   const inner = Math.max(4, width - 2);
   if (pct == null) return dim('[') + dim('·'.repeat(inner)) + dim(']');
@@ -280,14 +285,13 @@ function renderResourceBar(pct, width) {
 
 // ─── Dashboard Builder ─────────────────────────────────────────────────────
 
-/** Build the full-width htop-style dashboard string from an IPC status object. */
 function buildDashboard(status, systemStats) {
   const lines = [];
   const cols = getTermWidth();
   const isNarrow = cols < 80;
-  const barW = Math.max(10, cols - 8); // usable width for bars
+  const barW = Math.max(10, cols - 8);
 
-  // ─── Header ──────────────────────────────────────────────────
+  // ─── Header ──
   const hdrText = ` Pi CoreAI — Live Dashboard `;
   const hdrPadL = Math.floor((cols - 4 - hdrText.length) / 2);
   const hdrPadR = cols - 4 - hdrText.length - hdrPadL;
@@ -296,7 +300,7 @@ function buildDashboard(status, systemStats) {
   lines.push(`╚${'═'.repeat(cols - 2)}╝`);
   lines.push('');
 
-  // ─── Daemon Status + System Load (merged one line) ───────────
+  // ─── Daemon Status + System Load (merged one line) ──
   const daemonOK = !!status.daemon?.running;
   const icon = daemonOK ? green('●') : red('●');
   const statusLabel = daemonOK ? green('Running') : red('Stopped');
@@ -306,7 +310,6 @@ function buildDashboard(status, systemStats) {
   const upStr = uptimeSecs > 0 ? `Uptime ${formatUptime(uptimeSecs)}` : '';
   const daemonLeft = `  ${icon} ${bold('Daemon')} ${statusLabel}  │ ${pidStr}  ${upStr}`;
 
-  // System load suffix (right-aligned)
   let sysRight = '';
   if (systemStats) {
     const parts = [];
@@ -334,36 +337,49 @@ function buildDashboard(status, systemStats) {
   }
   lines.push('');
 
-  // ─── Agent Hierarchy (full org chart) ────────────────────────
+  // ─── Agent Hierarchy ──
+  // Per plan §4: Show agent name (agent|kernel, agent|html, agent|bash), never "Worker"
+  // Color: kernel=red, PM=blue, workers=green
   lines.push(sectionDivider('Agent Hierarchy', cols));
-  if (status.orgChart?.kernel) {
-    const kSessionCount = status.orgChart.kernel.sessionCount;
-    const kStatus = status.kernel?.status || 'active';
-    lines.push(`  ${bold(cyan('Kernel'))} ${statusDot(kStatus)}  ${bold(kSessionCount)}/3 ${dim('sessions')}  ${dim(status.kernel?.id?.slice(-12) || '')}`);
+  const chart = status.orgChart;
+  if (chart?.kernel) {
+    const k = chart.kernel;
+    // Kernel in RED
+    lines.push(`  ${_RED}${bold(k.name)}${_R} ${statusDot(k.status)}  ${bold(k.projectCount)}/${k.maxProjects} ${dim('projects')}`);
 
-    for (const child of status.orgChart.children || []) {
-      const cType = (child.type || 'AGENT').toUpperCase();
-      const cColor = child.type === 'pm' ? _YLW : (child.type === 'worker' ? _BLU : '');
-      const cLabel = cColor ? `${cColor}${bold(cType)}${_R}` : bold(cType);
-      const cIndent = '  ';
-      const cConnector = isNarrow ? '├ ' : '├─';
-      lines.push(`  ${cIndent}${cConnector} ${cLabel} ${statusDot(child.status)}  ${bold(child.sessionCount)}/3 ${dim('sessions')}  ${dim(child.status || '')}  ${dim(child.id?.slice(-12) || '')}`);
+    // PM Agents in BLUE
+    for (const pm of chart.pmChildren || []) {
+      const pmConnector = isNarrow ? '├ ' : '├─';
+      lines.push(`  │ ${pmConnector} ${_BLU}${bold(pm.name)}${_R} ${statusDot(pm.status)}  ${bold(pm.projectCount)}/${pm.maxProjects} ${dim('projects')}  ${dim(pm.taskCount > 0 ? `${pm.taskCount} tasks` : '')}`);
 
-      for (const gc of child.children || []) {
-        const gType = (gc.type || 'AGENT').toUpperCase();
-        const gColor = gc.type === 'pm' ? _YLW : (gc.type === 'worker' ? _BLU : '');
-        const gLabel = gColor ? `${gColor}${gType}${_R}` : gType;
-        const gIndent = isNarrow ? '    ' : '  │ ';
-        const gConnector = isNarrow ? '├ ' : '├─';
-        lines.push(`  ${gIndent}${gConnector} ${gLabel} ${statusDot(gc.status)}  ${bold(gc.sessionCount)}/3 ${dim('sessions')}  ${dim(gc.status || '')}  ${dim(gc.id?.slice(-12) || '')}`);
+      // Workers under PM — names only, no "worker" label
+      for (const w of pm.workers || []) {
+        const wConnector = isNarrow ? '├ ' : '├─';
+        lines.push(`  │ │ ${wConnector} ${_GRN}${bold(w.name)}${_R} ${statusDot(w.status)}  ${dim(w.taskCount > 0 ? `${w.taskCount} tasks` : 'idle')}`);
       }
+    }
+
+    // Direct workers under kernel — names only
+    for (const w of chart.directWorkers || []) {
+      const wConnector = isNarrow ? '├ ' : '├─';
+      lines.push(`  │ ${wConnector} ${_GRN}${bold(w.name)}${_R} ${statusDot(w.status)}  ${dim(w.taskCount > 0 ? `${w.taskCount} tasks` : 'idle')}`);
+    }
+
+    if ((chart.pmChildren || []).length === 0 && (chart.directWorkers || []).length === 0) {
+      lines.push(`  │ ${dim('No agents yet')}`);
     }
   } else {
     lines.push(`  ${dim('No agent hierarchy data')}`);
   }
   lines.push('');
 
-  // ─── Tasks ───────────────────────────────────────────────────
+  // ─── Projects ──
+  lines.push(sectionDivider('Projects', cols));
+  const p = status.projects || {};
+  lines.push(`  ${dim('Total')} ${bold(String(p.total))}  │  ${green('●')} ${bold(String(p.active))} ${dim('active')}`);
+  lines.push('');
+
+  // ─── Tasks ──
   const t = status.tasks || {};
   lines.push(sectionDivider('Tasks', cols));
   const taskSegs = [
@@ -378,39 +394,15 @@ function buildDashboard(status, systemStats) {
   lines.push(`  ${yellow(t.pending || 0)} ${dim('pending')}  ${cyan(t.inProgress || 0)} ${dim('in-progress')}  ${magenta(t.review || 0)} ${dim('review')}  ${blue(t.test || 0)} ${dim('test')}  ${green(t.done || 0)} ${dim('done')}  ${red(t.failed || 0)} ${dim('failed')}`);
   lines.push('');
 
-  // ─── Sessions ────────────────────────────────────────────────
-  lines.push(sectionDivider('Sessions', cols));
-  const sTotal = status.sessions?.total || 0;
-  const sActive = status.sessions?.active || 0;
-  lines.push(`  ${dim('Total')} ${bold(String(sTotal))}  │  ${statusDot(sActive > 0 ? 'active' : 'idle')} ${bold(String(sActive))} ${dim('Active')}`);
-  if (status.recentSessions?.length) {
-    for (const s of status.recentSessions.slice(0, isNarrow ? 3 : 6)) {
-      const sIcon = !s.ended_at ? green('●') : dim('✓');
-      let sLine = `  ${sIcon} ${bold((s.id || '').slice(-16))}`;
-      sLine += `  ${dim('a:')} ${(s.agent_id || '?').slice(-18)}`;
-      sLine += `  ${dim('s:')} ${s.stage || '?'}`;
-      const sDur = formatDuration(s.started_at, s.ended_at);
-      if (sDur !== '-') sLine += `  ${dim(sDur)}`;
-      const maxLen = cols - 6;
-      if (sLine.replace(/\x1b\[[0-9;]*m/g, '').length > maxLen) {
-        sLine = stripAnsi(sLine).slice(0, maxLen - 3) + dim('…');
-      }
-      lines.push(sLine);
-    }
-  } else {
-    lines.push(`  ${dim('No sessions')}`);
-  }
-  lines.push('');
-
-  // ─── Activity Feed ───────────────────────────────────────────
+  // ─── Activity Feed ──
   lines.push(sectionDivider('Activity Feed', cols));
   if (status.activityFeed?.length) {
     const feedLimit = isNarrow ? 4 : 8;
     for (const a of status.activityFeed.slice(0, feedLimit)) {
       const timeStr = a.time ? new Date(a.time).toLocaleTimeString() : '';
-      const typeColor = activityTypeColor(a.type);
+      const eColor = eventColor(a.type);
       const aMsg = (a.message || '');
-      const prefix = `  ${dim(timeStr)}  ${typeColor ? `${typeColor}[${a.type}]${_R}` : `[${a.type}]`}`;
+      const prefix = `  ${dim(timeStr)}  ${eColor ? `${eColor}[${a.type}]${_R}` : `[${a.type}]`}`;
       const prefixLen = stripAnsi(prefix).length;
       const maxMsgLen = Math.max(10, cols - prefixLen - 3);
       const clippedMsg = aMsg.length > maxMsgLen ? aMsg.slice(0, maxMsgLen - 3) + '…' : aMsg;
@@ -421,35 +413,31 @@ function buildDashboard(status, systemStats) {
   }
   lines.push('');
 
-  // ─── Pending Approvals (prominent warning block) ─────────────
+  // ─── Pending Approvals ──
   if (status.pendingApprovals > 0) {
     lines.push(sectionDivider(yellow('⚠ Pending Approvals'), cols));
     lines.push(`  ${yellow(`● ${status.pendingApprovals} approval(s) awaiting Kernel decision`)}`);
     lines.push(`  ${dim('Approve:')} ${bold('cai approve <id>')}  ${dim('Deny:')} ${bold('cai deny <id>')}`);
-    lines.push('');
+    lines.push(' ');
   }
 
-  // ─── University ──────────────────────────────────────────────
+  // ─── University ──
   lines.push(sectionDivider('University', cols));
-  lines.push(`  ${dim('Skills')} ${bold(String(status.university?.skills || 0))}  │  ${dim('Research')} ${bold(String(status.university?.researchEntries || 0))}  │  ${dim('Knowledge Base')} ${bold(String((status.university?.skills || 0) + (status.university?.researchEntries || 0)))}`);
+  lines.push(`  ${dim('Skills')} ${bold(String(status.university?.skills || 0))}  │  ${dim('Research')} ${bold(String(status.university?.researchEntries || 0))}`);
   lines.push('');
 
-  // ─── Footer ──────────────────────────────────────────────────
+  // ─── Footer ──
   const footerNow = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const footerSep = dim('─'.repeat(Math.max(2, cols - 4)));
   const footerText = `Last updated: ${footerNow}  │  Press ${bold('q')} to quit  │  Ctrl+C to exit`;
-  lines.push(`  ${footerSep}`);
+  lines.push(`  ${dim('─'.repeat(Math.max(2, cols - 4)))}`);
   lines.push(`  ${dim(footerText)}`);
 
   return lines.join('\n');
 }
 
-function stripAnsi(str) {
-  return str.replace(/\x1b\[[0-9;]*m/g, '');
-}
+// ─── Commands ───────────────────────────────────────────────────────────────
 
 async function cmdStatus(options = {}) {
-  // ─── Static mode (--once or non-TTY) ──────────────────────────
   if (options.once || !process.stdout.isTTY) {
     try {
       const [status, cpuPercent] = await Promise.all([
@@ -473,11 +461,10 @@ async function cmdStatus(options = {}) {
     return;
   }
 
-  // ─── Live TUI mode ───────────────────────────────────────────
+  // ─── Live TUI mode ──
   let running = true;
   const stdin = process.stdin;
   const wasRaw = stdin.isRaw;
-  let sigwinch = false;
 
   try {
     if (stdin.isTTY && stdin.setRawMode) stdin.setRawMode(true);
@@ -497,13 +484,12 @@ async function cmdStatus(options = {}) {
   };
   stdin.on('data', onData);
 
-  // SIGWINCH: signal the loop to pick up new terminal dimensions
+  let sigwinch = false;
   const onResize = () => { sigwinch = true; };
   process.on('SIGWINCH', onResize);
 
-  // Switch to alternate screen buffer
-  process.stdout.write('\x1b[?1049h');   // enter alt buffer
-  process.stdout.write('\x1b[?25l');     // hide cursor
+  process.stdout.write('\x1b[?1049h');
+  process.stdout.write('\x1b[?25l');
 
   const leave = () => {
     running = false;
@@ -513,18 +499,15 @@ async function cmdStatus(options = {}) {
     } catch {}
     stdin.removeListener('data', onData);
     process.removeListener('SIGWINCH', onResize);
-    process.stdout.write('\x1b[?25h');   // show cursor
-    process.stdout.write('\x1b[?1049l'); // exit alt buffer
+    process.stdout.write('\x1b[?25h');
+    process.stdout.write('\x1b[?1049l');
   };
 
   process.on('SIGINT', () => { leave(); process.exit(0); });
   process.on('SIGTERM', () => { leave(); process.exit(0); });
 
   while (running) {
-    if (sigwinch) {
-      sigwinch = false;
-      // Re-read terminal dimensions on next draw
-    }
+    if (sigwinch) { sigwinch = false; }
     try {
       const [status, cpuPercent] = await Promise.all([
         sendIpcRequest('status'),
@@ -537,8 +520,7 @@ async function cmdStatus(options = {}) {
         cpuPercent,
       };
       const output = buildDashboard(status, stats);
-      process.stdout.write('\x1b[H');  // cursor home, no clear — we overwrite
-      // Clear from cursor to end of screen, then write new content
+      process.stdout.write('\x1b[H');
       process.stdout.write('\x1b[J');
       process.stdout.write(output + '\n');
     } catch (err) {
@@ -557,39 +539,184 @@ async function cmdStatus(options = {}) {
   leave();
 }
 
+async function cmdProjects() {
+  try {
+    const projects = await sendIpcRequest('projects.list');
+    if (!projects || projects.length === 0) {
+      console.log('No projects found. Create one with: cai goal "<description>"');
+      return;
+    }
+
+    console.log(`${bold(cyan('Projects'))}\n`);
+    for (const p of projects) {
+      const icon = p.status === 'active' ? green('●') : dim('✓');
+      const manager = p.managerName || 'N/A';
+      console.log(`  ${icon} ${bold(p.id)}  "${p.description}"`);
+      console.log(`      ${dim('Manager:')} ${manager}  ${dim('Tasks:')} ${p.tasksDone}/${p.tasksTotal}`);
+      if (p.workspacePath) {
+        console.log(`      ${dim('Workspace:')} ${p.workspacePath}`);
+      }
+      console.log('');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdGoal(description, dirname) {
+  if (!description) {
+    console.log('Usage: cai goal "<description>" [--dirname <folder_name>]');
+    console.log('  Creates a new Project with the given goal text.');
+    console.log('  --dirname: Custom folder name for the workspace directory');
+    return;
+  }
+  try {
+    const result = await sendIpcRequest('goal.create', { description, dirname });
+    if (result.error) { console.error('Error:', result.error); return; }
+    const project = result.project;
+    console.log(`${green('✓')} Project created: ${bold(project.id)}`);
+    console.log(`  "${project.description}"`);
+    console.log(`  Manager: ${project.managerAgentId}`);
+    if (project.workspacePath) {
+      console.log(`  Workspace: ${cyan(project.workspacePath)}`);
+    }
+    if (result.activity) {
+      console.log(`  Initial Activity: ${result.activity.id} — "${result.activity.title}"`);
+    }
+    console.log('');
+    console.log(`  ${dim('Go to workspace:')} cd ${project.workspacePath || '.'}`);
+    console.log(`  ${dim('Open in pi:')} cd ${project.workspacePath || '.'} && pi --session-id ${result.activity?.id || ''}`);
+    console.log(`  ${dim('View:')} cai projects`);
+    console.log(`  ${dim('Activities:')} cai activities`);
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdActivities() {
+  try {
+    const activities = await sendIpcRequest('activities.list');
+    if (!activities || activities.length === 0) {
+      console.log('No activities found.');
+      return;
+    }
+
+    console.log(`${bold(cyan('Activities'))}\n`);
+
+    // Group by project
+    const byProject = {};
+    for (const a of activities) {
+      const pid = a.projectId || 'unknown';
+      if (!byProject[pid]) {
+        byProject[pid] = { projectDescription: a.projectDescription || '', projectStatus: a.projectStatus || '', activities: [] };
+      }
+      byProject[pid].activities.push(a);
+    }
+
+    for (const [pid, group] of Object.entries(byProject)) {
+      console.log(`  ${bold(pid)}  "${group.projectDescription}"  ${dim(`[${group.projectStatus}]`)}`);
+      for (const a of group.activities) {
+        const statusIcon = statusDot(a.status);
+        const tasksTotal = a.tasksTotal || a.tasks?.length || 0;
+        const tasksDone = a.tasksDone || (a.tasks || []).filter(t => t.status === 'done').length || 0;
+        console.log(`    ${statusIcon} ${bold(a.title || a.id)}  ${dim(a.status)}  ${dim(`${tasksDone}/${tasksTotal} tasks`)}`);
+        // Show doc links per plan §7
+        const docLinks = [];
+        if (a.planPath) docLinks.push(`plan: ${a.planPath}`);
+        if (a.architecturePath) docLinks.push(`arch: ${a.architecturePath}`);
+        if (docLinks.length > 0) {
+          console.log(`      ${dim('Docs:')} ${dim(docLinks.join('  '))}`);
+        }
+        if (a.tasks?.length) {
+          for (const t of a.tasks) {
+            const tIcon = t.status === 'done' ? green('✓') : t.status === 'in-progress' || t.status === 'assigned' ? cyan('→') : dim('·');
+            const agentName = t.assignedAgentId ? (a.agentName || '') : '';
+            console.log(`      ${tIcon} ${t.title}  ${dim(`[${t.status}]`)}${agentName ? `  ${dim('→')} ${agentName}` : ''}`);
+          }
+        }
+      }
+      console.log('');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
 async function cmdSessions(options = {}) {
   try {
-    if (options.id) {
-      const detail = await sendIpcRequest('sessions.detail', { id: options.id });
-      if (!detail) { console.log('Session not found.'); return; }
-      console.log('Session:', detail.session.id);
-      console.log(`  Agent: ${detail.agent?.type || '?'} (${detail.session.agent_id})`);
-      console.log(`  Stage: ${detail.session.stage}`);
-      console.log(`  Started: ${formatTimestamp(detail.session.started_at)}`);
-      console.log(`  Ended: ${detail.session.ended_at ? formatTimestamp(detail.session.ended_at) : 'Active'}`);
-      if (detail.task) console.log(`  Task: ${detail.task.title} [${detail.task.status}]`);
-      console.log(`\n  Activities (${detail.activities.length}):`);
-      for (const a of detail.activities) {
-        console.log(`    [${a.type}] ${a.message}`);
+    const sessions = await sendIpcRequest('sessions.list', { projectId: options.projectId || null });
+    if (!sessions || sessions.length === 0) {
+      console.log('No sessions found.');
+      return;
+    }
+
+    console.log(`${sessions.length} session(s):\n`);
+
+    for (const s of sessions) {
+      const icon = s.status !== 'done' && s.status !== 'complete' ? green('●') : dim('✓');
+      const displayId = s.title ? `${s.id.slice(0, 16)}…` : s.id;
+      const detail = s.title || s.activityTitle || '';
+      console.log(`  ${icon} ${bold(displayId)}  ${dim('→')} ${detail}  ${dim(detail ? '' : s.projectDescription || '')}`);
+      if (s.title) console.log(`      ${dim('Task:')} ${s.id}  ${dim('Project:')} ${s.projectId}`);
+      else console.log(`      ${dim('ID:')} ${s.id}  ${dim('Project:')} ${s.projectId}`);
+      if (s.agentName) console.log(`      ${dim('Agent:')} ${s.agentName}`);
+      if (s.workspacePath) console.log(`      ${dim('Workspace:')} ${s.workspacePath}`);
+      if (s.title && (s.status === 'assigned' || s.status === 'in-progress')) {
+        console.log(`      ${dim('Open:')} cai sessions --open ${s.id}`);
       }
-    } else if (options.log && options.id) {
-      const log = await sendIpcRequest('sessions.log', { id: options.id });
-      if (!log) { console.log('Session not found.'); return; }
-      for (const entry of log) {
-        console.log(`[${formatTimestamp(entry.timestamp)}] ${entry.type}: ${entry.message}`);
+      console.log('');
+    }
+
+    console.log(dim('To open a session:'));
+    console.log(dim('  Use cai sessions --id <session-id> for details'));
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdAgents() {
+  try {
+    const chart = await sendIpcRequest('agents.tree');
+    if (!chart?.kernel) { console.log('No agents found.'); return; }
+
+    console.log(bold(cyan('Agent Hierarchy')));
+    console.log(dim('  (kernel in red, PMs in blue, worker-agents in green)'));
+    console.log('');
+
+    // Kernel (red)
+    const k = chart.kernel;
+    console.log(`  ${_RED}${bold('●')}${_R} ${_RED}${bold(k.name)}${_R}  ${dim(`${k.projectCount}/${k.maxProjects} projects`)}  ${dim(`[${k.status}]`)}`);
+
+    // PMs (blue)
+    for (const pm of chart.pmChildren || []) {
+      console.log(`  │ ${_BLU}${bold('●')}${_R} ${_BLU}${bold(pm.name)}${_R}  ${dim(`${pm.projectCount}/${pm.maxProjects} projects`)}  ${dim(`[${pm.status}]`)}`);
+      for (const w of pm.workers || []) {
+        console.log(`  │ │ ${_GRN}${bold('●')}${_R} ${_GRN}${bold(w.name)}${_R}  ${dim(`${w.taskCount} tasks`)}  ${dim(`[${w.status}]`)}`);
       }
-    } else {
-      const sessions = await sendIpcRequest('sessions.list', options);
-      if (!sessions || sessions.length === 0) {
-        console.log('No sessions found.');
-        return;
-      }
-      console.log(`${sessions.length} session(s):\n`);
-      for (const s of sessions) {
-        const icon = !s.ended_at ? '●' : '✓';
-        console.log(`  ${icon} ${s.id.slice(-16)}  agent: ${s.agent_id.slice(-12)}  stage: ${s.stage}  ${formatDuration(s.started_at, s.ended_at)}`);
-      }
-      console.log('\nUse --id <session-id> for details or --log <session-id> for activity log');
+    }
+
+    // Direct workers under kernel (green)
+    for (const w of chart.directWorkers || []) {
+      console.log(`  │ ${_GRN}${bold('●')}${_R} ${_GRN}${bold(w.name)}${_R}  ${dim(`${w.taskCount} tasks`)}  ${dim(`[${w.status}]`)}`);
+    }
+
+    if ((chart.pmChildren || []).length === 0 && (chart.directWorkers || []).length === 0) {
+      console.log(`  │ ${dim('No agents yet')}`);
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdGoalList() {
+  try {
+    const projects = await sendIpcRequest('projects.list');
+    if (!projects || projects.length === 0) { console.log('No projects found.'); return; }
+    console.log(`${projects.length} project(s):\n`);
+    for (const p of projects) {
+      console.log(`  ${p.status === 'active' ? green('●') : dim('✓')} ${bold(p.id)}  "${p.description}"  ${dim(`[${p.status}]`)}`);
+      console.log(`    ${dim('Tasks:')} ${p.tasksDone}/${p.tasksTotal} done  ${dim('Activities:')} ${p.activityCount}`);
+      console.log('');
     }
   } catch (err) {
     console.error('Error:', err.message);
@@ -601,7 +728,6 @@ async function cmdUniversity(options = {}) {
     if (options.run) {
       console.log('Running University analysis...');
       const result = await sendIpcRequest('university.run');
-      console.log(`Research collected: ${result.researchCollected}`);
       console.log(`Skills created: ${result.skillsCreated}`);
       console.log(`Total skills: ${result.totalSkills}`);
       return;
@@ -612,16 +738,19 @@ async function cmdUniversity(options = {}) {
     console.log('║     Pi CoreAI — University           ║');
     console.log('╚══════════════════════════════════════╝');
     console.log('');
+    console.log(`Total skills: ${status.totalSkills}`);
     console.log(`Research entries: ${status.researchEntries}`);
     console.log(`Failure-derived skills: ${status.failureDerived}`);
-    console.log(`Total skills: ${status.totalSkills}`);
     console.log('');
-    console.log('Skills:');
-    for (const s of status.skills || []) {
-      console.log(`  • ${s.topic} (${s.source})`);
+    if (status.skills?.length) {
+      console.log('Skills:');
+      for (const s of status.skills.slice(0, 10)) {
+        console.log(`  • ${s.name || s.topic}  ${dim(`[${s.source}]`)}`);
+      }
+      if (status.skills.length > 10) console.log(`  ${dim(`… and ${status.skills.length - 10} more`)}`);
     }
     console.log('');
-    console.log('Use --run to trigger analysis on completed sessions');
+    console.log('Use --run to trigger analysis');
   } catch (err) {
     console.error('Error:', err.message);
   }
@@ -632,72 +761,12 @@ async function cmdCompact(options = {}) {
     const dryRun = options.dryRun || false;
     console.log(dryRun ? 'Dry-run compact preview...' : 'Running compact...');
     const result = await sendIpcRequest(dryRun ? 'compact.dry-run' : 'compact.run', options);
-    console.log(`Sessions archived: ${result.sessionsArchived}`);
+    console.log(`Tasks archived: ${result.sessionsArchived}`);
     console.log(`Skills deduplicated: ${result.skillsDeduplicated}`);
     console.log(`Agents pruned: ${result.agentsPruned}`);
     if (result.details?.length > 0) {
       console.log('\nDetails:');
       for (const d of result.details) console.log(`  • ${d}`);
-    }
-  } catch (err) {
-    console.error('Error:', err.message);
-  }
-}
-
-async function cmdAgents() {
-  try {
-    const tree = await sendIpcRequest('agents.tree');
-    if (!tree.kernel) { console.log('No agents found.'); return; }
-
-    console.log('Agent Hierarchy:\n');
-    console.log(`  Kernel: ${tree.kernel.id.slice(-16)}  sessions: ${tree.kernel.sessions?.length || 0}/3`);
-
-    function printChildren(children, indent = '  ') {
-      for (const child of children) {
-        const sid = child.id.slice(-12);
-        const active = child.sessions?.filter(s => !s.ended_at).length || 0;
-        console.log(`${indent}├─ ${child.type.toUpperCase()}: ${sid}  sessions: ${active}/${child.session_capacity || 3}  [${child.status}]`);
-        if (child.children?.length > 0) printChildren(child.children, indent + '│  ');
-      }
-    }
-
-    printChildren(tree.children);
-    console.log('\nUse `cai sessions --agent <id>` to see sessions for an agent');
-  } catch (err) {
-    console.error('Error:', err.message);
-  }
-}
-
-async function cmdGoalAdd(description) {
-  if (!description) { console.log('Usage: cai goal add "<description>"'); return; }
-  try {
-    const result = await sendIpcRequest('goal.add', { description });
-    if (result.error) { console.error('Error:', result.error); return; }
-    console.log(`Goal created: ${result.goal.id.slice(-16)}`);
-    console.log(`  "${result.goal.description}"`);
-    const tasks = await sendIpcRequest('tasks.list', { goalId: result.goal.id });
-    console.log(`  Tasks: ${tasks?.length || 0} created`);
-    for (const t of tasks || []) console.log(`    • ${t.title} [${t.status}]`);
-  } catch (err) {
-    console.error('Error:', err.message);
-  }
-}
-
-async function cmdGoalList() {
-  try {
-    const goals = await sendIpcRequest('goal.list');
-    if (!goals || goals.length === 0) { console.log('No goals found.'); return; }
-    console.log(`${goals.length} goal(s):\n`);
-    for (const g of goals) {
-      const tasks = g.tasks || [];
-      const done = tasks.filter(t => t.status === 'done').length;
-      console.log(`  ${g.status === 'active' ? '●' : '✓'} ${g.id.slice(-16)}  "${g.description}"`);
-      console.log(`    Tasks: ${done}/${tasks.length} done`);
-      for (const t of tasks) {
-        const icon = t.status === 'done' ? '✓' : t.status === 'in-progress' ? '→' : t.status === 'pending' ? '·' : '✗';
-        console.log(`      ${icon} ${t.title} [${t.status}]`);
-      }
-      console.log('');
     }
   } catch (err) {
     console.error('Error:', err.message);
@@ -727,79 +796,13 @@ async function cmdDeny(id) {
   }
 }
 
-async function cmdGoto(query) {
-  try {
-    const result = await sendIpcRequest('tasks.search', { query: query || '' });
-    if (!result || !result.results || result.results.length === 0) {
-      if (query) console.log(`No tasks match "${query}".`);
-      else console.log('No tasks found.');
-      return;
-    }
-
-    console.log(bold(cyan(`╔${'═'.repeat(Math.min(78, process.stdout.columns - 2))}╗`)));
-    console.log(bold(cyan(`║${' '.repeat(4)}Pi CoreAI — Task Search: ${result.total} result(s) for "${query || 'all'}"`)));
-    console.log(bold(cyan(`╚${'═'.repeat(Math.min(78, process.stdout.columns - 2))}╝`)));
-    console.log('');
-
-    for (let i = 0; i < result.results.length; i++) {
-      const r = result.results[i];
-      const t = r.task;
-      const s = r.session;
-      const g = r.goal;
-      const statusIcon = statusDot(t.status);
-      const statusLabel = t.status;
-
-      console.log(`  ${bold(String(i + 1))}. ${statusIcon} ${bold(t.title)}`);
-      console.log(`     ${dim('Task:')} ${t.id}`);
-      console.log(`     ${dim('Status:')} ${statusLabel}`);
-      if (g) console.log(`     ${dim('Goal:')} ${g.description}`);
-      if (s) {
-        const sDur = formatDuration(s.started_at, s.ended_at);
-        console.log(`     ${dim('Session:')} ${s.id}  ${dim('stage:')} ${s.stage}  ${dim('dur:')} ${sDur}`);
-        if (s.transcript_path) console.log(`     ${dim('Transcript:')} ${s.transcript_path}`);
-      }
-
-      // Show related activities (up to 3)
-      if (r.activities && r.activities.length > 0) {
-        const acts = r.activities.slice(-3);
-        for (const a of acts) {
-          const tColor = activityTypeColor(a.type);
-          const ts = new Date(a.timestamp).toLocaleTimeString();
-          const actColor = tColor ? `${tColor}[${a.type}]${_R}` : `[${a.type}]`;
-          const aMsg = (a.message || '').length > 60 ? (a.message || '').slice(0, 57) + '...' : (a.message || '');
-          console.log(`     ${dim(ts)}  ${actColor} ${dim(aMsg)}`);
-        }
-      }
-
-      if (s && s.transcript_path) {
-        console.log(`     ${green('→')} ${dim('Open transcript:')} ${bold(s.transcript_path)}`);
-      }
-      console.log('');
-    }
-
-    // Summary footer
-    console.log(`  ${dim('─'.repeat(Math.min(76, process.stdout.columns - 4)))}`);
-    console.log(`  ${dim(`${result.total} task(s) | ${result.results.filter(r => r.task.status === 'in-progress').length} active | ${result.results.filter(r => r.task.status === 'done').length} done`)}`);
-    if (result.results.some(r => r.session?.transcript_path)) {
-      console.log(`  ${dim('Use the transcript path above to jump directly to a task in Pi.')}`);
-    }
-
-  } catch (err) {
-    if (err.message.includes('Daemon not running')) {
-      console.log('Daemon not running. Use `cai start` to start it.');
-      return;
-    }
-    console.error('Error:', err.message);
-  }
-}
-
 async function cmdSpawnRequests() {
   try {
     const requests = await sendIpcRequest('spawn_requests.list');
     if (!requests || requests.length === 0) { console.log('No spawn requests.'); return; }
-    console.log('Pending spawn requests:\n');
+    console.log('Spawn requests:\n');
     for (const r of requests) {
-      console.log(`  ${r.id.slice(-16)}  PM: ${r.requesting_pm_id.slice(-12)}  → ${r.proposed_child_type}`);
+      console.log(`  ${r.id.slice(-16)}  PM: ${r.requestingPmId.slice(-12)}  → ${r.proposedChildName}`);
       console.log(`    Reason: ${r.reason}`);
       console.log(`    Status: ${r.status}`);
       if (r.status === 'pending') console.log(`    Approve: cai approve ${r.id}  |  Deny: cai deny ${r.id}`);
@@ -815,9 +818,8 @@ async function cmdLogs(options = {}) {
   try {
     const result = await sendIpcRequest('logs', { lines, follow: options.follow });
     for (const entry of result.entries || []) console.log(entry);
-    if (options.follow) {
+    if (options.follow && result.follow) {
       console.log(`\nFollowing logs... (${result.totalLines || 0} total lines)`);
-      // Poll for new entries
       let lastCount = result.totalLines || 0;
       const interval = setInterval(async () => {
         try {
@@ -860,9 +862,8 @@ async function cmdLogs(options = {}) {
 async function cmdConfig(options = {}) {
   try {
     if (options.key && options.value !== undefined) {
-      const result = await sendIpcRequest('config.set', { key: options.key, value: options.value });
-      if (result.success) console.log(`Config ${options.key} set to ${JSON.stringify(options.value)}`);
-      else console.error('Failed to set config');
+      await sendIpcRequest('config.set', { key: options.key, value: options.value });
+      console.log(`Config ${options.key} set to ${JSON.stringify(options.value)}`);
     } else {
       const config = await sendIpcRequest('config.get');
       console.log('CoreAI Configuration:\n');
@@ -876,19 +877,77 @@ async function cmdConfig(options = {}) {
   }
 }
 
+function cmdCompletion() {
+  const script = `#!/usr/bin/env bash
+# Pi CoreAI — bash completion for \`cai\` CLI
+# Generated by \`cai completion\`
+# Source this file or add to ~/.bashrc:
+#   eval "\$(cai completion)"
+
+_cai_completions()
+{
+    local cur prev words cword
+    _init_completion -s || return
+
+    local commands="status goal projects activities sessions agents university task compact approve deny spawn-requests start stop restart logs config init help"
+    local status_opts="--once -1"
+    local goal_opts="--dirname"
+    local sessions_opts="--project --id --open"
+    local university_opts="--run"
+    local compact_opts="--dry-run --older-than"
+    local logs_opts="--follow -f"
+    local config_opts="set"
+    local config_keys="budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl maxActiveSessions workspaceDir"
+    local task_opts="submit"
+
+    if [[ \$cword -eq 1 ]]; then
+        COMPREPLY=(\$(compgen -W "\${commands}" -- "\${cur}"))
+        return
+    fi
+
+    case "\${words[1]}" in
+        status|st) COMPREPLY=(\$(compgen -W "\${status_opts}" -- "\${cur}")) ;;
+        sessions|session) COMPREPLY=(\$(compgen -W "\${sessions_opts}" -- "\${cur}")) ;;
+        university|uni|u) COMPREPLY=(\$(compgen -W "\${university_opts}" -- "\${cur}")) ;;
+        compact|c) COMPREPLY=(\$(compgen -W "\${compact_opts}" -- "\${cur}")) ;;
+        logs|log) COMPREPLY=(\$(compgen -W "\${logs_opts}" -- "\${cur}")) ;;
+        config)
+            if [[ \$cword -eq 2 ]]; then
+                COMPREPLY=(\$(compgen -W "\${config_opts}" -- "\${cur}"))
+            elif [[ \$cword -eq 3 && "\${words[2]}" == "set" ]]; then
+                COMPREPLY=(\$(compgen -W "\${config_keys}" -- "\${cur}"))
+            fi
+            ;;
+        *) COMPREPLY=() ;;
+    esac
+}
+
+if [[ -n "\$BASH_VERSION" ]]; then
+    complete -F _cai_completions cai
+fi
+`;
+  console.log(script);
+}
+
 async function cmdInit() {
   console.log('Initializing Pi CoreAI...\n');
   fs.mkdirSync(STATE_DIR, { recursive: true });
   console.log(`✓ State directory: ${STATE_DIR}`);
 
-  // Check if daemon script exists
+  // Create subdirectories
+  const dirs = ['state/projects', 'state/activities', 'state/tasks', 'state/agents',
+    'state/spawn_requests', 'state/registry', 'events', 'docs', 'skills'];
+  for (const d of dirs) {
+    fs.mkdirSync(path.join(STATE_DIR, d), { recursive: true });
+  }
+  console.log('✓ Data directories created');
+
   if (fs.existsSync(SERVICE_SCRIPT)) {
     console.log(`✓ Service script: ${SERVICE_SCRIPT}`);
   } else {
     console.log(`⚠ Service script not found at ${SERVICE_SCRIPT}`);
   }
 
-  // Try to register the systemd service
   const serviceDir = path.join(HOME, '.config', 'systemd', 'user');
   try {
     fs.mkdirSync(serviceDir, { recursive: true });
@@ -903,10 +962,57 @@ async function cmdInit() {
   } catch {}
 
   console.log('');
-  console.log('CoreAI initialized. Start the service with: cai start');
-  console.log('Or via systemd: systemctl --user start coreai');
+
+  // Install CLI symlink
+  const localBin = path.join(HOME, '.local', 'bin');
+  try {
+    fs.mkdirSync(localBin, { recursive: true });
+    const linkTarget = path.join(localBin, 'cai');
+    if (fs.existsSync(linkTarget)) fs.unlinkSync(linkTarget);
+    fs.symlinkSync(CLI_SCRIPT, linkTarget);
+    fs.chmodSync(CLI_SCRIPT, 0o755);
+    console.log(`✓ cai CLI installed at: ${linkTarget}`);
+  } catch (err) {
+    console.log(`  ⚠ Could not symlink cai: ${err.message}`);
+    console.log(`    Try: sudo ln -s ${CLI_SCRIPT} /usr/local/bin/cai`);
+  }
+
+  // Install bash completion
+  const bcDir = path.join(HOME, '.local', 'share', 'bash-completion', 'completions');
+  try {
+    fs.mkdirSync(bcDir, { recursive: true });
+    if (fs.existsSync(COMPLETION_FILE)) {
+      const dest = path.join(bcDir, 'cai');
+      fs.copyFileSync(COMPLETION_FILE, dest);
+      fs.chmodSync(dest, 0o644);
+      console.log(`✓ Bash completion installed at: ${dest}`);
+    }
+  } catch (err) {
+    console.log(`  ⚠ Could not install completion: ${err.message}`);
+  }
+
+  // Add eval line to ~/.bashrc if not already present
+  const bashrcPath = path.join(HOME, '.bashrc');
+  try {
+    let bashrc = '';
+    if (fs.existsSync(bashrcPath)) {
+      bashrc = fs.readFileSync(bashrcPath, 'utf-8');
+    }
+    const marker = '# Pi CoreAI completion';
+    const evalLine = '\n' + marker + '\nif command -v cai &>/dev/null; then\n  eval "$(cai completion 2>/dev/null)"\nfi\n';
+    if (!bashrc.includes(marker)) {
+      fs.appendFileSync(bashrcPath, evalLine);
+      console.log('✓ Added completion eval to ~/.bashrc');
+    } else {
+      console.log('  ∼ Completion eval already in ~/.bashrc');
+    }
+  } catch (err) {
+    console.log(`  ⚠ Could not update ~/.bashrc: ${err.message}`);
+  }
+
   console.log('');
-  console.log('Inside Pi, use /autopilot to adopt a session.');
+  console.log('CoreAI initialized. Start the service with: cai start');
+  console.log('');
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -926,20 +1032,81 @@ async function main() {
       break;
     }
 
+    case 'goal': {
+      // cai goal "<text>" [--dirname <name>]
+      const goalArgs = args.slice(1);
+      let goalText = '';
+      let dirname = null;
+      for (let i = 0; i < goalArgs.length; i++) {
+        if (goalArgs[i] === '--dirname' && goalArgs[i + 1]) {
+          dirname = goalArgs[++i];
+        } else if (goalArgs[i].startsWith('--')) {
+          // skip other flags
+        } else {
+          goalText += (goalText ? ' ' : '') + goalArgs[i];
+        }
+      }
+      if (!goalText) { console.log('Usage: cai goal "<description>" [--dirname <folder_name>]'); break; }
+      await cmdGoal(goalText, dirname);
+      break;
+    }
+
+    case 'projects':
+    case 'project':
+      await cmdProjects();
+      break;
+
+    case 'activities':
+    case 'activity':
+      await cmdActivities();
+      break;
+
     case 'sessions':
     case 'session': {
       const flags = {};
       for (let i = 1; i < args.length; i++) {
-        if (args[i] === '--id') flags.id = args[++i];
-        else if (args[i] === '--agent') flags.agentId = args[++i];
-        else if (args[i] === '--stage') flags.stage = args[++i];
-        else if (args[i] === '--log') flags.log = true;
-        else if (args[i] === '--active') flags.active = true;
+        if (args[i] === '--project') flags.projectId = args[++i];
+        else if (args[i] === '--id') flags.id = args[++i];
+        else if (args[i] === '--open') flags.open = args[++i];
       }
-      if (flags.log && !flags.id) { console.log('Usage: cai sessions --log <session-id>'); return; }
-      await cmdSessions(flags);
+      if (flags.open) {
+        // Open the session in pi — actually execute cd && pi
+        const detail = await sendIpcRequest('sessions.open', { sessionId: flags.open });
+        if (!detail) { console.log('Session not found'); break; }
+        if (detail.piCommand && detail.workspaceDir) {
+          console.log(`${green('○')} Opening session ${flags.open} in pi...`);
+          console.log(`  ${dim('Workspace:')} ${detail.workspaceDir}\n`);
+          // Execute pi in the workspace directory
+          const { spawnSync } = await import('node:child_process');
+          const sessionId = flags.open;
+          const result = spawnSync('pi', ['--session-id', sessionId], {
+            cwd: detail.workspaceDir,
+            stdio: 'inherit',
+            shell: true,
+          });
+          if (result.error) {
+            console.error(`Error opening pi: ${result.error.message}`);
+            console.log(`Try manually: cd ${detail.workspaceDir} && pi --session-id ${sessionId}`);
+          }
+          console.log(`\n${dim('Session closed.')}`);
+        } else {
+          console.log(`Session ${flags.open} has no workspace directory.`);
+          console.log(JSON.stringify(detail, null, 2));
+        }
+      } else if (flags.id) {
+        const detail = await sendIpcRequest('sessions.detail', { id: flags.id });
+        console.log(JSON.stringify(detail, null, 2));
+      } else {
+        await cmdSessions(flags);
+      }
       break;
     }
+
+    case 'agents':
+    case 'agent':
+    case 'a':
+      await cmdAgents();
+      break;
 
     case 'university':
     case 'uni':
@@ -960,23 +1127,6 @@ async function main() {
       break;
     }
 
-    case 'agents':
-    case 'agent':
-    case 'a':
-      await cmdAgents();
-      break;
-
-    case 'goal':
-      if (args[1] === 'add' && args[2]) await cmdGoalAdd(args.slice(2).join(' '));
-      else if (args[1] === 'list') await cmdGoalList();
-      else console.log('Usage: cai goal add "<description>" | cai goal list');
-      break;
-
-    case 'goto':
-    case 'go':
-      await cmdGoto(args.slice(1).join(' '));
-      break;
-
     case 'approve':
       await cmdApprove(args[1]);
       break;
@@ -995,12 +1145,13 @@ async function main() {
     case 'stop':
     case 'restart': {
       const { spawnSync } = await import('node:child_process');
+      const tsxBin = new URL('../node_modules/.bin/tsx', import.meta.url).pathname;
       if (cmdName === 'restart') {
-        spawnSync(process.execPath, [SERVICE_SCRIPT, 'stop'], { stdio: 'inherit' });
+        spawnSync(tsxBin, [SERVICE_SCRIPT, 'stop'], { stdio: 'inherit' });
         await new Promise(r => setTimeout(r, 1000));
-        spawnSync(process.execPath, [SERVICE_SCRIPT, 'start'], { stdio: 'inherit' });
+        spawnSync(tsxBin, [SERVICE_SCRIPT, 'start'], { stdio: 'inherit' });
       } else {
-        spawnSync(process.execPath, [SERVICE_SCRIPT, cmdName], { stdio: 'inherit' });
+        spawnSync(tsxBin, [SERVICE_SCRIPT, cmdName], { stdio: 'inherit' });
       }
       break;
     }
@@ -1026,6 +1177,34 @@ async function main() {
       }
       break;
 
+    case 'task': {
+      const subCmd = args[1];
+      const taskId = args[2];
+      if (subCmd === 'submit' && taskId) {
+        const result = await sendIpcRequest('task.submit', { id: taskId });
+        if (result.error) { console.error('Error:', result.error); break; }
+        console.log(`${green('✓')} Task ${taskId} submitted for review`);
+      } else if (subCmd === 'approve' && taskId) {
+        const result = await sendIpcRequest('task.approve', { id: taskId });
+        if (result.error) { console.error('Error:', result.error); break; }
+        console.log(`${green('✓')} Task ${taskId} approved — passed review`);
+      } else if (subCmd === 'done' && taskId) {
+        const result = await sendIpcRequest('task.done', { id: taskId });
+        if (result.error) { console.error('Error:', result.error); break; }
+        console.log(`${green('✓')} Task ${taskId} marked done`);
+      } else {
+        console.log('Usage:');
+        console.log('  cai task submit <task-id>    Submit task for review');
+        console.log('  cai task approve <task-id>   Approve review, mark as review-passed');
+        console.log('  cai task done <task-id>      Mark review-passed task as done (test passed)');
+      }
+      break;
+    }
+
+    case 'completion':
+      cmdCompletion();
+      break;
+
     case 'init':
       await cmdInit();
       break;
@@ -1034,28 +1213,31 @@ async function main() {
     case '-h':
     case 'help':
       console.log(`
-Pi CoreAI — cai CLI
+Pi CoreAI — cai CLI (v2, file-based)
 
 Usage:
-  cai status              Live dashboard (auto-refresh, htop-style). Press q to quit
-  cai status --once        Static one-shot status output (for scripts/pipe)
-  cai sessions             List sessions (--id <id> for detail, --log <id> for activity log)
-  cai university           University summary (--run to trigger analysis)
-  cai compact              Archive old sessions, dedup skills, prune agents (--dry-run to preview)
-  cai agents               Show agent hierarchy tree
-  cai goal add "<desc>"    Create a new goal
-  cai goal list            List all goals with tasks
-  cai goto <query>          Search tasks by name + activity ("activityname|taskname" pipeline)
-  cai approve <id>         Approve a pending spawn request
-  cai deny <id>            Deny a pending spawn request
-  cai spawn-requests       List spawn requests
-  cai start                Start the daemon
-  cai stop                 Stop the daemon
-  cai restart              Restart the daemon
-  cai logs [--follow]      View daemon logs
-  cai config               View configuration
-  cai config set <k> <v>   Set a config value
-  cai init                 Initialize CoreAI
+  cai status [--once]           Live dashboard (htop-style, q to quit)
+  cai goal "<text>"              Create a new Project from goal text
+  cai projects                   List all Projects
+  cai activities                 Activity Tree/List view
+  cai sessions [--project <id>]  List sessions
+  cai agents                     Agent hierarchy (kernel=red, PM=blue, worker-agents=green)
+  cai university [--run]         University status & analysis
+  cai compact [--dry-run]        Archive, dedup, prune
+  cai task submit <id>           Submit task for review
+  cai task approve <id>          Approve reviewed task (mark review-passed)
+  cai task done <id>             Mark reviewed task as done
+  cai approve <id>               Approve spawn request
+  cai deny <id>                  Deny spawn request
+  cai spawn-requests             List spawn requests
+  cai start                      Start the daemon
+  cai stop                       Stop the daemon
+  cai restart                    Restart the daemon
+  cai logs [--follow]            View daemon logs
+  cai config                     View configuration
+  cai config set <k> <v>         Set a config value
+  cai completion                  Output bash completion script
+  cai init                       Initialize CoreAI data directory
       `);
       break;
 

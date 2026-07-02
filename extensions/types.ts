@@ -1,140 +1,187 @@
 /**
- * Pi CoreAI — Core type definitions for the multi-agent orchestration system.
+ * Pi CoreAI — Core type definitions (v2, file-based)
  *
- * Aligned with the plan: each entity maps to the spec in §9 Data Model.
- * Agent / Session / Skill wrap real pi objects (§3 Ownership Model).
- * Task, SpawnRequest, Activity, Goal are CoreAI-native concepts.
+ * Aligned with the plan §9:
+ *   - No database — per-record JSON, NDJSON events, Markdown docs
+ *   - Naming: agent|<profession>, skill|<skillname>
+ *   - Hierarchy: Project → Activity → Task
+ *   - Roles: kernel | pm | worker
  */
 
 // ─── Agent (wraps a real pi agent) ─────────────────────────────────────────
+// name follows agent|<profession>: agent|kernel, agent|html, agent|bash, etc.
 
-export interface AgentStats {
-  successRate: number;       // 0–1
-  avgDurationMs: number;
-  tokensUsed: number;
-  cost: number;
-}
+export type AgentRole = 'kernel' | 'pm' | 'worker';
 
 export interface AgentData {
   id: string;
-  piObjectId: string;
-  type: 'kernel' | 'pm' | 'worker';
-  parentId: string | null;         // null for kernel
-  sessionCapacity: 3;              // fixed per plan
-  currentSessionCount: number;
-  ownershipMarkerType: 'tag' | 'registry';
-  adoptedVia: 'created-by-coreai' | 'autopilot-adoption';
-  status: 'active' | 'idle' | 'busy';
-  stats: AgentStats;
-  createdAt: number;
-}
-
-// ─── Session (wraps a real pi session) ─────────────────────────────────────
-
-export interface SessionData {
-  id: string;
-  piObjectId: string;
-  agentId: string;                 // owning agent
-  taskId: string | null;
-  ownershipMarkerType: 'tag' | 'registry';
-  stage: 'in-progress' | 'review' | 'test';
-  startedAt: number;
-  endedAt: number | null;
-  transcriptPath: string | null;
-}
-
-// ─── Skill (wraps a real pi skill file) ────────────────────────────────────
-
-export interface SkillData {
-  id: string;
+  /** The human-readable name: agent|kernel, agent|html, agent|bash */
+  name: string;
+  role: AgentRole;
+  /** pi's native object ID if applicable */
   piObjectId: string | null;
-  agentId: string | null;
+  /** null for kernel */
+  parentId: string | null;
+  /** max active Projects this agent can manage (kernel/pm) or max Tasks (worker) */
+  capacity: number;
+  /** Project IDs this agent currently manages (for kernel/pm) */
+  managingProjectIds: string[];
+  /** Task IDs currently assigned (for workers) */
+  currentTaskIds: string[];
   ownershipMarkerType: 'tag' | 'registry';
-  topic: string;
-  source: 'research' | 'failure-derived';
-  content: string;
+  status: 'active' | 'idle' | 'busy';
+  successRate: number;
+  avgDurationMs: number;
+  tokensUsed: number;
+  cost: number;
   createdAt: number;
 }
 
-// ─── Task (CoreAI-native) ─────────────────────────────────────────────────
+// ─── Project (= a Goal, 1:1) ───────────────────────────────────────────────
+// Created by `cai goal "<text>"`.
+
+export type ProjectStatus = 'active' | 'complete';
+
+export interface ProjectData {
+  id: string;
+  description: string;
+  status: ProjectStatus;
+  /** Fixed at creation time: the Manager (agent|kernel or a PM) */
+  managerAgentId: string;
+  /** Workspace directory path for project output files (e.g. ~/workstation/build_calculator) */
+  workspacePath: string;
+  /** Custom dirname override if user passed --dirname */
+  dirname: string;
+  activityIds: string[];
+  /** Every session (Manager's oversight + every Worker-Agent session) */
+  linkedSessionIds: string[];
+  createdAt: number;
+  completedAt: number | null;
+}
+
+// ─── Activity (per major unit of scope within a Project) ────────────────────
+
+export type ActivityStatus =
+  | 'pending'
+  | 'researching'
+  | 'in-progress'
+  | 'testing'
+  | 'complete';
+
+export interface ActivityData {
+  id: string;
+  projectId: string;
+  title: string;
+  status: ActivityStatus;
+  /** Pointer to docs/<activity-id>/plan.md */
+  planPath: string | null;
+  /** Pointer to docs/<activity-id>/architecture.md */
+  architecturePath: string | null;
+  taskIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+// ─── Task (concrete unit of work within an Activity) ────────────────────────
 
 export type TaskStatus =
   | 'pending'
   | 'assigned'
   | 'in-progress'
-  | 'review'
-  | 'test'
-  | 'failed-review'
-  | 'failed-test'
+  | 'submitted-for-review'
+  | 'changes-requested'
+  | 'review-passed'
+  | 'reopened-for-test-fix'
   | 'done';
+
+export interface ReviewFeedbackEntry {
+  timestamp: number;
+  reviewerAgentId: string;
+  feedback: string;
+  round: number;
+}
 
 export interface TaskData {
   id: string;
-  goalId: string;
+  activityId: string;
+  projectId: string;
   title: string;
   description: string;
   status: TaskStatus;
+  /** The Worker-Agent assigned to this task */
   assignedAgentId: string | null;
   attemptCount: number;
-  dependencies: string[];
-  reviewResult: string | null;
-  testResult: string | null;
+  /** History of Manager feedback per review loop */
+  reviewFeedback: ReviewFeedbackEntry[];
+  /** Test feedback if reopened from Activity-level test */
+  testFeedback: string | null;
   createdAt: number;
+  updatedAt: number;
   completedAt: number | null;
 }
 
-// ─── SpawnRequest (CoreAI-native) ──────────────────────────────────────────
+// ─── Skill (skill|<skillname>) ─────────────────────────────────────────────
+
+export type SkillSource = 'research' | 'failure-derived';
+
+export interface SkillData {
+  id: string;
+  /** skill|<skillname> — e.g. skill|html, skill|php */
+  name: string;
+  agentSlug: string | null;
+  topic: string;
+  source: SkillSource;
+  content: string;
+  createdAt: number;
+}
+
+// ─── SpawnRequest (approval-gated sub-PM) ─────────────────────────────────
 
 export interface SpawnRequestData {
   id: string;
   requestingPmId: string;
-  proposedChildType: 'pm' | 'worker';
-  reason: string;                  // load detail
+  proposedChildName: string;
+  reason: string;
   status: 'pending' | 'approved' | 'denied';
-  decidedBy: string | null;        // kernel id
+  decidedBy: string | null;
   decidedAt: number | null;
   createdAt: number;
 }
 
-// ─── Activity (CoreAI-native event log) ────────────────────────────────────
+// ─── Event (append-only, time-ordered — replaces old "Activity" event log) ─
 
-export type ActivityType =
-  | 'assigned'
+export type EventType =
+  | 'project-created'
+  | 'activity-research-started'
+  | 'task-assigned'
+  | 'task-submitted-for-review'
   | 'review-pass'
   | 'review-fail'
+  | 'changes-requested'
   | 'test-pass'
   | 'test-fail'
+  | 'task-reopened-for-test-fix'
+  | 'activity-complete'
+  | 'project-complete'
   | 'spawn-request'
   | 'spawn-approved'
   | 'spawn-denied'
   | 'autopilot-adopted'
-  | 'goal-created'
-  | 'session-created'
-  | 'pm-spawned'
-  | 'task-done'
-  | string; // allow extensibility
+  | 'pm-assigned'
+  | 'worker-spawned'
+  | string;
 
-export interface ActivityData {
-  id: string;
+export interface EventData {
   timestamp: number;
   actorAgentId: string;
-  sessionId: string | null;
+  projectId: string | null;
+  activityId: string | null;
   taskId: string | null;
-  type: ActivityType;
+  type: EventType;
   message: string;
 }
 
-// ─── Goal (CoreAI-native) ─────────────────────────────────────────────────
-
-export interface GoalData {
-  id: string;
-  description: string;
-  status: 'active' | 'completed' | 'failed';
-  createdAt: number;
-  taskIds: string[];
-}
-
-// ─── Config (CoreAI-native) ───────────────────────────────────────────────
+// ─── Config ────────────────────────────────────────────────────────────────
 
 export interface CoreAIConfig {
   budgetCapTokens: number;
@@ -143,6 +190,12 @@ export interface CoreAIConfig {
   reviewStrictness: 'standard' | 'strict';
   testStrictness: 'standard' | 'strict';
   retryCapPerTask: number;
+  /** URL for the Aseel reference (§5a) */
+  aseelReferenceUrl: string;
+  /** Max active projects (sessions) the kernel/PM can manage at once */
+  maxActiveSessions: number;
+  /** Default workspace directory for project output files */
+  workspaceDir: string;
 }
 
 export const DEFAULT_CONFIG: CoreAIConfig = {
@@ -152,25 +205,129 @@ export const DEFAULT_CONFIG: CoreAIConfig = {
   reviewStrictness: 'standard',
   testStrictness: 'standard',
   retryCapPerTask: 3,
+  aseelReferenceUrl: 'https://raw.githubusercontent.com/salehawal/aseel/main/prompt.md',
+  maxActiveSessions: 6,
+  workspaceDir: '~/workstation',
 };
+
+// ─── IPC envelope ──────────────────────────────────────────────────────────
+
+export interface IpcRequest {
+  jsonrpc: '2.0';
+  id: number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface IpcSuccessResponse {
+  jsonrpc: '2.0';
+  id: number;
+  result: unknown;
+}
+
+export interface IpcErrorResponse {
+  jsonrpc: '2.0';
+  id: number;
+  error: { code: number; message: string };
+}
+
+export type IpcResponse = IpcSuccessResponse | IpcErrorResponse;
 
 // ─── Utilities ─────────────────────────────────────────────────────────────
 
-export function generateId(): string {
-  const now = new Date();
-  const dd = String(now.getDate()).padStart(2, '0');
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const yy = String(now.getFullYear()).slice(-2);
-  const hh = String(now.getHours()).padStart(2, '0');
-  const min = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  return `${dd}${mm}${yy}${hh}${min}${ss}`;
-}
-
 export function generateUuid(): string {
-  // Simple UUID v4
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0;
     return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
   });
+}
+
+/** Generate an agent ID: agent-<short-uuid> */
+export function generateAgentId(): string {
+  return `agent-${generateUuid().slice(0, 8)}`;
+}
+
+/** Generate a skill ID: skill-<short-uuid> */
+export function generateSkillId(): string {
+  return `skill-${generateUuid().slice(0, 8)}`;
+}
+
+/** Generate a spawn request ID: sr-<short-uuid> */
+export function generateSpawnRequestId(): string {
+  return `sr-${generateUuid().slice(0, 8)}`;
+}
+
+/** Generate an event log line (we don't use IDs for events — they're NDJSON) */
+export function generateEventId(): string {
+  return `evt-${generateUuid().slice(0, 8)}`;
+}
+
+/** Current date as YYYY-MM-DD for event log rotation */
+export function dateStamp(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** Extract first 2 words from text as a TitleCase string (for human-readable IDs) */
+export function twoWordSummary(text: string): string {
+  const cleaned = text.replace(/[:;,.!?()"'\[\]{}]+/g, ' ').trim();
+  const words = cleaned.split(/\s+/).filter(w => w.length > 0);
+  const firstTwo = words.slice(0, 2);
+  if (firstTwo.length === 0) return 'Unknown';
+  return firstTwo.map(w => w[0].toUpperCase() + w.slice(1).toLowerCase()).join('');
+}
+
+/** Compact timestamp: YYYYMMDDHHMM */
+export function timestampCompact(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const h = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${y}${m}${day}${h}${min}`;
+}
+
+/** Generate a project ID: PR-<Summary>-YYYYMMDDHHMM */
+export function generateProjectId(description: string): string {
+  return `PR-${twoWordSummary(description)}-${timestampCompact()}`;
+}
+
+/** Generate an activity ID: ACT-<Summary>-YYYYMMDDHHMM */
+export function generateActivityId(title: string): string {
+  return `ACT-${twoWordSummary(title)}-${timestampCompact()}`;
+}
+
+/** Generate a task ID: TA-<Summary>-YYYYMMDDHHMM */
+export function generateTaskId(title: string): string {
+  const summary = twoWordSummary(title);
+  return `TA-${summary}-${timestampCompact()}`;
+}
+
+/** 
+ * Extract 2 significant words from text for directory naming.
+ * Filters out common English articles (a, an, the) and returns lowercase words joined with underscore.
+ */
+export function twoWordDirname(text: string): string {
+  const articles = new Set(['a', 'an', 'the']);
+  const cleaned = text.replace(/[:;,.!?()"'\[\]{}]+/g, ' ').trim();
+  const allWords = cleaned.split(/\s+/).filter(w => w.length > 0);
+  // Filter out articles, take first 2 significant words
+  const significant = allWords.filter(w => !articles.has(w.toLowerCase()));
+  let dirWords: string[];
+  if (significant.length >= 2) {
+    dirWords = significant.slice(0, 2);
+  } else if (significant.length === 1) {
+    // Only 1 significant word, pad with next non-article word from original
+    const secondWord = allWords.filter(w => w.toLowerCase() !== significant[0].toLowerCase())[0] || 'project';
+    dirWords = [significant[0], secondWord];
+  } else {
+    // No significant words at all (rare edge case)
+    dirWords = allWords.length >= 2 ? allWords.slice(0, 2) : ['new', 'project'];
+  }
+  return dirWords.map(w => w.toLowerCase()).join('_');
+}
+
+/** Slugify a string for file/directory names */
+export function slugify(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }

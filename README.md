@@ -1,63 +1,65 @@
-# Pi CoreAI
+# Pi CoreAI (v2)
 
-**CLI-first Pi extension** that turns `pi` into an autonomous, supervised agentic coding workforce — operated from the terminal. A human defines goals; a **Kernel Agent** orchestrates workers, applies review & test gates, and learns from results.
+**File-based Pi extension** that turns `pi` into an autonomous, supervised agentic coding workforce — operated from the terminal. A human defines goals; a **Manager** (Kernel or PM) breaks each goal into **Activities**, researches and plans each Activity, assigns **Tasks** to Worker-Agents, and only marks work done after it passes review and testing.
 
-`cai` (CLI) and `coreai` (service) are two entry points into the same underlying extension. `cai` is the terminal client; `coreai` is the headless background service. They communicate over **local IPC** (Unix domain socket, JSON-RPC 2.0).
+`cai` (CLI) and `coreai` (service) communicate over **local IPC** (Unix domain socket, JSON-RPC 2.0).
 
 ---
 
-## Architecture
+## Architecture (v2)
 
 ```
 ┌────────────────────────────────────────────────────────────┐
 │                     cai (CLI)                               │
-│  status | sessions | university | compact | agents | goal   │
-│  approve | deny | start | stop | logs | config | init      │
-│  (thin client — connects via IPC/Unix socket)               │
+│  status | goal | projects | activities | sessions | agents  │
+│  approve | deny | university | compact | start | stop       │
 └────────────────────┬────────────────────────────────────────┘
-                     │ IPC (Unix domain socket, JSON-RPC 2.0)
+                     │ Unix domain socket, JSON-RPC
 ┌────────────────────▼────────────────────────────────────────┐
-│                   coreai (service)                          │
+│                    coreai (service)                          │
 │                                                              │
-│   ┌──────────────┐    ┌──────────────────────────────┐      │
-│   │ Kernel Agent  │    │  PM Agent Pool (dynamic,      │      │
-│   │ (scheduler,   │───▶│  spawned on demand, needs     │      │
-│   │  goal owner)  │◀───│  kernel approval to nest)     │      │
-│   └──────┬───────┘    └──────────────┬───────────────┘      │
-│          │                           │                       │
-│          ▼                           ▼                       │
-│   ┌──────────────────────────────────────────────────────┐  │
-│   │  Session Manager  (≤3 sessions/agent, wraps pi       │  │
-│   │  sessions — no reimplementation)                     │  │
-│   └──────────────────────────────────────────────────────┘  │
-│   ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐  │
-│   │ Review Gate  │  │  Test Gate   │  │  University       │  │
-│   │ (code review)│  │ (functional) │  │  (research+mine)  │  │
-│   └──────────────┘  └──────────────┘  └──────────────────┘  │
-│   ┌──────────────────────────────────────────────────────┐  │
-│   │ State Store (In-memory + JSON flush)                   │  │
-│   │  goals, tasks, agents, sessions, skills, activities,  │  │
-│   │  spawn requests, config                               │  │
-│   └──────────────────────────────────────────────────────┘  │
+│  ┌──────────────┐    ┌──────────────────────────────┐      │
+│  │ agent|kernel  │    │  PM Agent Pool                │      │
+│  │ (Manager,     │───▶│  assigned per-Project when    │      │
+│  │  ≤3 Projects) │◀───│  Kernel capacity exceeded)     │      │
+│  └──────┬───────┘    └──────────────┬───────────────┘      │
+│         │                           │                       │
+│         ▼                           ▼                       │
+│  ┌──────────────────────────────────────────────────────┐  │
+│  │  research → develop → review → test  pipeline          │  │
+│  │  (Project → Activity → Task hierarchy)                 │  │
+│  └──────────────────────────────────────────────────────┘  │
+│  ┌──────────────────────────────────────────────────────┐  │
+│  │  File-based State Store (no database)                  │  │
+│  │  per-record JSON, NDJSON events, Markdown docs         │  │
+│  └──────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
+## Key Changes in v2
+
+- **No database** — SQLite removed. State is plain files: JSON per record, NDJSON event log, Markdown documents.
+- **New hierarchy** — Project → Activity → Task replaces flat Goal → Task model.
+- **Agent naming** — `agent|kernel`, `agent|html`, `agent|bash`, `agent|php`, etc.
+- **Skill naming** — `skill|<skillname>` convention (e.g. `skill|html`, `skill|php`).
+- **Manager/Worker** — Kernel and PM Agents are Managers; Worker-Agents do the actual development.
+- **Color coding** — kernel=red, PM=blue, Worker-Agents=green (never the word "worker" in status).
+
+---
+
 ## Installation
 
+As a pi extension, CoreAI installs via pi's standard extension flow. A post-install hook automatically creates the data directory and registers the CLI + service.
+
 ```bash
-# Install the extension from within the project
+# Install
 pi install ./path/to/pi-coreai
 
-# Initialize CoreAI (creates data dir, installs service file)
+# Or initialize manually
 cai init
-
-# Start the daemon
 cai start
-
-# Or via systemd
-systemctl --user start coreai
 ```
 
 ---
@@ -66,128 +68,114 @@ systemctl --user start coreai
 
 | Command | Description |
 |---------|-------------|
-| `cai status` | Live system dashboard — daemon, agents, sessions, tasks, goals, university |
-| `cai sessions` | List sessions (`--id <id>` for detail, `--log <id>` for activity log) |
-| `cai university` | University status (`--run` to trigger analysis on completed sessions) |
-| `cai compact` | Archive old sessions, dedup skills, prune agents (`--dry-run` to preview) |
-| `cai agents` | Show agent hierarchy tree (Kernel → PMs → workers) |
-| `cai goal add "..."` | Create a new goal (decomposed into tasks automatically) |
-| `cai goal list` | List all goals with their tasks |
+| `cai status` | Live dashboard — daemon, agents, projects, tasks, activity feed |
+| `cai goal "<text>"` | Create a new **Project** from goal text (no `add` subcommand) |
+| `cai projects` | Browse all projects |
+| `cai activities` | Tree/list view of activities and their tasks |
+| `cai sessions` | List all sessions across projects |
+| `cai agents` | Agent hierarchy (kernel=red, PM=blue, Worker-Agents=green) |
 | `cai approve <id>` | Approve a pending spawn request |
 | `cai deny <id>` | Deny a pending spawn request |
-| `cai start` | Start the coreai daemon |
-| `cai stop` | Stop the coreai daemon |
-| `cai restart` | Restart the coreai daemon |
-| `cai logs [--follow]` | View daemon logs or tail them |
+| `cai spawn-requests` | List spawn requests |
+| `cai university [--run]` | University status / trigger analysis |
+| `cai compact [--dry-run]` | Archive, dedup, prune |
+| `cai start` | Start the daemon |
+| `cai stop` | Stop the daemon |
+| `cai restart` | Restart the daemon |
+| `cai logs [--follow]` | View daemon logs |
 | `cai config` | View configuration |
-| `cai config set <k> <v>` | Set a configuration value |
-| `cai init` | Initialize CoreAI (data dir, service registration) |
+| `cai config set <k> <v>` | Set a config value |
+| `cai init` | Initialize CoreAI data directory |
 
 ### From Pi
 
 | Command | Description |
 |---------|-------------|
 | `/autopilot` | Adopt the current Pi session under CoreAI management |
+| `/goto [query]` | Show or search task info |
+| `/cai` | Quick daemon status check |
 
 ---
 
-## How CoreAI Works
+## How CoreAI Works (v2)
 
 ### 1. Set a Goal
 
 ```bash
-cai goal add "Build a REST API for a todo app"
+cai goal "Build a REST API for a todo app"
 ```
 
-The Kernel Agent creates tasks from the goal and stores them as `pending`.
+Creates a **Project** with an initial Activity. The Manager (Kernel if <3 active Projects, otherwise a PM) is assigned.
 
-### 2. Daemon Assigns Work
+### 2. Research Phase
 
-The `coreai` daemon (running 24/7) continuously:
-- **Assigns pending tasks** to worker agents (up to 3 sessions per agent)
-- **Manages the agent hierarchy** — spawns PM agents when load exceeds capacity
-- **Review Gate** — tasks move to review state; static code review checks for correctness
-- **Test Gate** — tasks move to test state; functional verification
-- **Completes tasks** — marks done only after both gates pass
+The Manager performs research:
+1. Generates `plan.md` — enumerates the Tasks needed
+2. Generates `architecture.md` — structural contract using the Aseel visual language (§5a)
+3. Assigns each Task to a Worker-Agent
 
-### 3. Agent Hierarchy
+### 3. Develop → Review → Test
 
 ```
-                Kernel Agent  (1 per coreai instance — up to 3 sessions)
-               /        |        \
-        [session]  [session]  PM Agent A  (up to 3 sessions)
-                              /        \
-                       [session]   PM Agent B  (requires Kernel approval)
-                                     \
-                                  [session]
+Task: pending → assigned → in-progress → submitted-for-review
+  → (changes-requested → in-progress loop) → review-passed
+  → (reopened-for-test-fix → in-progress loop) → done
+
+Activity: pending → researching → in-progress
+  → testing → (back to in-progress on affected task) → complete
 ```
 
-- Every agent has a **hard cap of 3 concurrent sessions**
-- PM Agents spawn automatically when load grows
-- Sub-PM spawning requires **Kernel Agent approval** (via `SpawnRequest`)
-
-### 4. Task Lifecycle
+### 4. Agent Hierarchy
 
 ```
-pending → assigned → in-progress → review → test → done
-                                      │         │
-                                      ▼         ▼
-                               failed-review  failed-test
-                                      │         │
-                                      └────┬────┘
-                                      re-queue or escalate
+agent|kernel  (red, max 3 active Projects)
+ ├─ agent|pm-xyz  (blue, assigned a Project when Kernel at capacity)
+ │   ├─ agent|html  (green, Worker-Agent)
+ │   └─ agent|bash  (green, Worker-Agent)
+ └─ agent|php  (green, direct Worker-Agent under Kernel)
 ```
 
-- **Review** = static code review (diff analysis, correctness checks)
-- **Test** = functional verification (test suite execution)
-- Failures are logged for the University to learn from
+### 5. University
 
-### 5. University Learns
-
-The University runs automatically (daily) or on demand (`cai university --run`):
-1. Mines completed sessions for failures and patterns
-2. Clusters recurring problems by topic
-3. Creates **skills** from research and failure analysis
-4. Skills are available for future sessions
+Mines completed Activities/Tasks for recurring patterns and failures, clusters skill gaps, and creates/updates skill files (`skill|<skillname>`).
 
 ### 6. Compact
 
-`cai compact` keeps the system lean:
-- Archives old completed sessions
-- Deduplicates overlapping skills
-- Prunes stale/unused agents with no sessions
+Archives old completed tasks, deduplicates overlapping skills, prunes unused agents.
 
 ---
 
-## Data Storage
+## Data Storage (File-based, No Database)
 
 All CoreAI state lives under `~/.pi/extensions/pi-coreai/`:
 
 ```
 ~/.pi/extensions/pi-coreai/
-├── state.json              # Persisted state snapshot (goals, tasks, agents, sessions, skills, activities, spawn requests, config)
-├── service.log             # Service activity log
-├── service.status.json     # Service heartbeat & status
-├── service.pid             # Process ID
-├── service.sock            # Unix domain socket (IPC)
-└── university/
-    ├── research/           # Research markdown from completed sessions
-    └── skills/             # Skill markdown files
+├── state/
+│   ├── projects/<project-id>.json
+│   ├── activities/<activity-id>.json
+│   ├── tasks/<task-id>.json
+│   ├── agents/<agent-id>.json
+│   ├── spawn_requests/<request-id>.json
+│   ├── registry/<pi-object-id>.json      # ownership side-registry (§3)
+│   └── config.json
+├── events/
+│   └── events-YYYY-MM-DD.ndjson          # append-only, daily rotation
+├── docs/
+│   └── <activity-id>/
+│       ├── plan.md
+│       └── architecture.md
+├── skills/
+│   └── <agent-slug>/<skill-slug>.md
+└── coreai.sock                           # IPC socket (not persisted)
 ```
-
----
-
-## Ownership Model
-
-CoreAI uses **pi's native agents, skills, and sessions** directly — never reimplementing them. It marks objects it manages via a **side-registry** (mapping pi object ID → CoreAI metadata), keeping all data in its own namespaced store.
-
-Adoption is always **user-initiated** via `/autopilot` inside Pi — CoreAI never reaches in on its own.
 
 ---
 
 ## Tech Stack
 
-- **Runtime**: Node.js + TypeScript for both `coreai` (service) and `cai` (CLI)
-- **IPC**: Unix domain socket (`net.createServer`) with JSON-RPC 2.0 protocol
-- **Storage**: In-memory state (plain objects/Maps) flushed periodically to flat JSON files + flat files for transcripts/skills
-- **Service supervision**: systemd unit for Linux
+- **Runtime**: Node.js + TypeScript (ESM modules)
+- **IPC**: Unix domain socket (`net` module) with JSON-RPC 2.0
+- **Storage**: Per-record JSON files, NDJSON event log, Markdown docs — **no database**
+- **Service supervision**: systemd (Linux) / launchd (macOS)
+- **TUI**: Raw ANSI terminal renderer, full-width htop-style

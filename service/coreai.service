@@ -1,14 +1,22 @@
 [Unit]
-Description=Pi CoreAI Kernel Agent Daemon
+Description=Pi CoreAI Kernel Agent Daemon (v2, file-based)
 Documentation=https://pi.dev
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/workspace/development/pi-coreai
-ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai
-ExecStart=/usr/bin/node %h/workspace/development/pi-coreai/service/coreai.mjs run
-ExecStop=/usr/bin/node %h/workspace/development/pi-coreai/service/coreai.mjs stop
+Environment=PATH=%h/.nvm/versions/node/v24.16.0/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/state/projects
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/state/activities
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/state/tasks
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/state/agents
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/state/spawn_requests
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/events
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/docs
+ExecStartPre=mkdir -p %h/.pi/extensions/pi-coreai/skills
+ExecStart=%h/.nvm/versions/node/v24.16.0/bin/node --import tsx/esm %h/workspace/development/pi-coreai/service/coreai.mjs run
+ExecStop=%h/.nvm/versions/node/v24.16.0/bin/node --import tsx/esm %h/workspace/development/pi-coreai/service/coreai.mjs stop
 Restart=on-failure
 RestartSec=10
 StandardOutput=append:%h/.pi/extensions/pi-coreai/daemon.log

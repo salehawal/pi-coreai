@@ -1,34 +1,47 @@
 /**
- * Pi CoreAI — Pi extension entry point.
+ * Pi CoreAI — Pi extension entry point (v2, file-based).
  *
  * Ships as a standard Pi extension. Provides:
  * - /autopilot command — adopt current Pi session under CoreAI management
- * - Ownership marking hooks (tag or registry)
- * - Minimal event hooks for daemon IPC communication
+ * - /goto command — search/view current session's task info
+ * - /cai command — quick daemon status check
  *
- * The heavy lifting (task assignment, Review Gate, Test Gate, PM spawning,
- * University, Compact) runs in the coreai service.
- * This extension is a thin shim for in-session interaction.
+ * The heavy lifting (task lifecycle, hierarchy, Review/Test gates) runs
+ * in the coreai daemon. This extension is a thin shim for in-session interaction.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { Type } from 'typebox';
-import { StringEnum } from '@earendil-works/pi-ai';
 import { registerCommands } from './commands.js';
 
+const STATE_DIR = path.join(os.homedir(), '.pi', 'extensions', 'pi-coreai');
+
+/** Run cai init equivalent if the data directory doesn't exist yet. */
+function ensureInitialized(): void {
+  if (fs.existsSync(STATE_DIR)) return;
+  console.log('[coreai] First run — initializing data directory...');
+  const dirs = ['state/projects', 'state/activities', 'state/tasks', 'state/agents',
+    'state/spawn_requests', 'state/registry', 'events', 'docs', 'skills'];
+  for (const d of dirs) {
+    fs.mkdirSync(path.join(STATE_DIR, d), { recursive: true });
+  }
+}
+
 export default function (pi: ExtensionAPI) {
-  // ─── Initialize ─────────────────────────────────────────────────────────
   let initialized = false;
   let registered = false;
 
-  // ─── Commands ───────────────────────────────────────────────────────────
+  // Fallback init: if the pi post-install hook didn't run, do it now
+  ensureInitialized();
+
   function registerCommandsInternal(): void {
     if (registered) return;
     registerCommands(pi);
     registered = true;
   }
 
-  // ─── Session Events ────────────────────────────────────────────────────
   pi.on('session_start', async (_event, ctx) => {
     if (!initialized) {
       initialized = true;
@@ -36,21 +49,14 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // ─── Agent Events ──────────────────────────────────────────────────────
   pi.on('agent_end', async (_event, _ctx) => {
-    // The daemon handles task pickup and assignment.
-    // This hook exists for future real-time status updates.
+    // Daemon handles task pickup. Placeholder for future real-time updates.
   });
 
-  // ─── Resources ─────────────────────────────────────────────────────────
   pi.on('resources_discover', async (_event, ctx) => {
     if (!initialized) {
       initialized = true;
       registerCommandsInternal();
     }
   });
-
-  // Ownership marker capability probe (Phase 0 per §3 — for future use)
-  // Currently defaults to 'registry' strategy for all object types.
-  // Future: probe each type once and build internal capability table.
 }

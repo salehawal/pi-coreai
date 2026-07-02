@@ -1,0 +1,33 @@
+1- calling gall is like this: cai gaol "goal text"
+2- when gall it will be a project session and it will link all related agents sesssions
+3- agents will be names agent|profesison for example agent|html, agent|bash
+4- in cai status Agent Hierarchy: show the agent name not"Worker"
+5- pm is created or assigned if kernel-agent or in short "agent|kernel" in red color, pm are blue, workers agents are greed but dont mention "worker" in status
+6- skils will be named "skill|skillname" for example skill|html,skill|php and so on
+7- cai sessions: will list project sessions and allow me to tavigate sessions up/down to select and open in pi, even if it is completed
+
+
+1- make cai commands auto compelted in terminal, for exampple if i type cai pro and then press tab it will autocomplete to projects
+2- add in settings max active sessions and set it to 6 by default
+3- in project dont name it like this "proj-80818807" name it like this "PR"+"2 words summary of the projects"+"-YYYYYMMDDHHMM"
+also name the rest as follow:
+  - activity : "ACT"+"2 words summary of the activity"+"-YYYYYMMDDHHMM"
+  - task: "TA"+"2 words summary of task"+"-YYYYYMMDDHHMM"
+
+
+------------------
+saleh@saleh-ws:~/workstation$ tree -L 2
+.
+├── calc_test
+│   ├── architecture.md
+│   └── plan.md
+├── login_page
+│   ├── architecture.md
+│   └── plan.md
+└── my_calc_app
+    ├── architecture.md
+    └── plan.md
+
+4 directories, 6 files
+
+as you see architecture.md & plan.md files are created but there is no other contents fro the actual projects

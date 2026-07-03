@@ -42,12 +42,14 @@ const CLI_SCRIPT = new URL('./cai', import.meta.url).pathname;
 
 // ─── IPC Client ─────────────────────────────────────────────────────────────
 
-function sendIpcRequest(method, params = {}) {
+function sendIpcRequest(method, params = {}, customTimeoutMs = 0) {
   return new Promise((resolve, reject) => {
     if (!fs.existsSync(SOCKET_FILE)) {
       reject(new Error('Daemon not running. Start it with: cai start'));
       return;
     }
+
+    const timeoutMs = customTimeoutMs || 15000;
 
     const client = net.createConnection(SOCKET_FILE, () => {
       const request = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
@@ -58,7 +60,7 @@ function sendIpcRequest(method, params = {}) {
     const timeout = setTimeout(() => {
       client.destroy();
       reject(new Error('IPC request timed out'));
-    }, 10000);
+    }, timeoutMs);
 
     client.on('data', (chunk) => {
       buffer += chunk.toString();
@@ -335,6 +337,12 @@ function buildDashboard(status, systemStats) {
     const sock = status.daemon.socketPath;
     lines.push(`  ${dim('Socket')} ${dim(sock.length > cols - 14 ? '…' + sock.slice(-cols + 17) : sock)}`);
   }
+
+  // ─── Pi Connection Status ──
+  const pi = status.pi || {};
+  const piIcon = pi.status === 'connected' ? green('●') : pi.status === 'checking' ? yellow('●') : red('●');
+  const piLabel = pi.status === 'connected' ? green(pi.status) : pi.status === 'checking' ? yellow(pi.status) : red(pi.status);
+  lines.push(`  ${piIcon} ${bold('Pi SDK')} ${piLabel}${pi.model ? ` ${dim(pi.model)}` : ''}${pi.lastError ? `  ${red('⚠')} ${dim(pi.lastError)}` : ''}`);
   lines.push('');
 
   // ─── Agent Hierarchy ──
@@ -859,6 +867,28 @@ async function cmdLogs(options = {}) {
   }
 }
 
+async function cmdConnect() {
+  console.log('Connecting to Pi...');
+  try {
+    const result = await sendIpcRequest('pi.connect');
+    if (result.success) {
+      console.log(`  ${green('✓')} ${result.message}`);
+      console.log(`  ${dim('Model:')} ${cyan(result.model)}`);
+    } else {
+      console.log(`  ${red('✗')} ${result.message}`);
+      console.log(`  ${dim('Tip:')} The API keys for the model may need to be configured.`);
+      console.log(`  ${dim('Check:')} cai config  ${dim('to see current configuration')}`);
+      console.log(`  ${dim('Or:')} cai status  ${dim('to see current connection status')}`);
+    }
+  } catch (err) {
+    if (err.message.includes('Daemon not running')) {
+      console.log('Daemon not running. Start it with: cai start');
+      return;
+    }
+    console.error(`  ${red('✗')} Error: ${err.message}`);
+  }
+}
+
 async function cmdConfig(options = {}) {
   try {
     if (options.key && options.value !== undefined) {
@@ -889,7 +919,7 @@ _cai_completions()
     local cur prev words cword
     _init_completion -s || return
 
-    local commands="status goal projects activities sessions agents university task compact approve deny spawn-requests start stop restart logs config init help"
+    local commands="status goal projects activities sessions connect agents university task compact approve deny spawn-requests start stop restart logs config init help"
     local status_opts="--once -1"
     local goal_opts="--dirname"
     local sessions_opts="--project --id --open"
@@ -897,7 +927,7 @@ _cai_completions()
     local compact_opts="--dry-run --older-than"
     local logs_opts="--follow -f"
     local config_opts="set"
-    local config_keys="budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl maxActiveSessions workspaceDir"
+    local config_keys="budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl maxActiveSessions workspaceDir piModel lastTestedModel maxRetriesPerMinute"
     local task_opts="submit"
 
     if [[ \$cword -eq 1 ]]; then
@@ -1102,6 +1132,11 @@ async function main() {
       break;
     }
 
+    case 'connect': {
+      await cmdConnect();
+      break;
+    }
+
     case 'agents':
     case 'agent':
     case 'a':
@@ -1220,6 +1255,7 @@ Usage:
   cai goal "<text>"              Create a new Project from goal text
   cai projects                   List all Projects
   cai activities                 Activity Tree/List view
+  cai connect                    Force Pi connection (sends test prompt)
   cai sessions [--project <id>]  List sessions
   cai agents                     Agent hierarchy (kernel=red, PM=blue, worker-agents=green)
   cai university [--run]         University status & analysis

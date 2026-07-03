@@ -30,4 +30,48 @@ saleh@saleh-ws:~/workstation$ tree -L 2
 
 4 directories, 6 files
 
-as you see architecture.md & plan.md files are created but there is no other contents fro the actual projects
+as you see architecture.md & plan.md files are created but there is no other contents fro the actual projects, fix it so that it will create the projects and the workflow and monitoring works
+
+
+
+
+--
+0- when calling any pi action, it should set the default model if it dose not work it will swithc the used model to any model with 'free' in its name, test by sending 'hi' b4 carrying out work
+1- when calling 'cai goal "create app" it should sent the prompt to ai using pi to get the following:
+1- summary 2 words project name 'project_name' of the new project to be used in folder name, and the rest of the app requiremnt to refrence to the project
+
+1- coreai should work completly in the background when i call 'cai goal""'
+2- check pi sdk https://pi.dev/docs/latest/sdk to use it so that all calls to pi must be using sdk to make sure that:
+  - coreai is connected to pi by runnign a "hi" prompt with the default model, if not working then it shoudl show it is disconnected and cant perform any task in commands or in status
+  - coreai can sent prompt and receive result to use in simple tasks like naming the project from the goal
+  - skills will be used and managed through pi skd
+  - since pi dose not have agent, agents will be created and managed in coreai for tasks execution, an agent in coreai is a md file that hase assigned skills + knowledege added to the file from univercity
+  - using pi sdk evens will be used to track tasks,activites status and execution failiur like model limit erro or mode out of time, so that you flag coreai is disconnected and go back to to connecting attemots loop to resolve the issue based on the feedback from pi by trying switvhing models or try again, tris not more than 20 attempts per minutes and can be changed from config
+  
+  
+----
+
+1- i run "cai goal "Create a Calculator html single page app" and then i found all these folders in wordstation?
+build_login  create_blog  create_calculator  create_todo  new_background  test_background  test_login
+the project folder should be only one
+2- it did not connect it show in status "  ● Pi SDK disconnected openrouter/free  ⚠ Reconnection failed — no working model
+"
+3- in status i need to track only active projects, no need to track completed projects and its details including counting pms and agents
+
+2- cai status | improvments
+ - in Agent Hierarchy, i need to see only numbers : Tasks,Pms,Agents in one line
+ - Remove Tasks Progress, and make Projects have Progress for each Project with under progress info [pending,in-progress, review,test,done,failed]
+ 
+ 
+--------------
+
+read the code, fix it so that all the workflow will work from cai goal to the end of project creation, make sure that status only show active projects and its details
+change the connect to pi logic to make sure it only check if pi prompt give response that it works
+the app should be able to load models available in pi and set the default one
+cai config set .. it should be auto comlected 
+task can have a attribute to set the model to be used in this task so that when agent run in pi it will use it, if not set it will use default model
+add cai connect to connect to pi
+
+guide line:
+this extension extends the core standards of pi, and it works with pi over sdk
+build and zip it to donwload

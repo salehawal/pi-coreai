@@ -110,6 +110,8 @@ export interface TaskData {
   status: TaskStatus;
   /** The Worker-Agent assigned to this task */
   assignedAgentId: string | null;
+  /** Override AI model for this task (e.g. 'openrouter/gemini-2.0-flash-001'). Null = use default model */
+  model: string | null;
   attemptCount: number;
   /** History of Manager feedback per review loop */
   reviewFeedback: ReviewFeedbackEntry[];
@@ -196,6 +198,14 @@ export interface CoreAIConfig {
   maxActiveSessions: number;
   /** Default workspace directory for project output files */
   workspaceDir: string;
+  /** Selected pi model for AI calls (e.g. 'openrouter/free', 'google/gemini-3.5-flash') */
+  piModel: string;
+  /** Tracks the last successfully tested model (for fallback) */
+  lastTestedModel: string;
+  /** Cached list of available models from pi --list-models */
+  availableModels: string[];
+  /** Max reconnection attempts per minute (default 20) */
+  maxRetriesPerMinute: number;
 }
 
 export const DEFAULT_CONFIG: CoreAIConfig = {
@@ -208,6 +218,10 @@ export const DEFAULT_CONFIG: CoreAIConfig = {
   aseelReferenceUrl: 'https://raw.githubusercontent.com/salehawal/aseel/main/prompt.md',
   maxActiveSessions: 6,
   workspaceDir: '~/workstation',
+  piModel: 'openrouter/free',
+  lastTestedModel: '',
+  availableModels: [],
+  maxRetriesPerMinute: 20,
 };
 
 // ─── IPC envelope ──────────────────────────────────────────────────────────

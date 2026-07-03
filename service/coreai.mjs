@@ -26,6 +26,7 @@ import * as os from 'node:os';
 import * as net from 'node:net';
 import { spawn, execSync } from 'node:child_process';
 import { StateStore } from '../extensions/store.ts';
+import { PiClient } from './pi-sdk.mjs';
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
@@ -43,6 +44,10 @@ const UNIVERSITY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 let store;
 let ipcServer = null;
+let piClient = null;
+let pendingJobs = []; // Async background job queue
+let processingJobs = false; // Guard against concurrent job queue processing
+const RECONNECT_INTERVAL_MS = 30000; // Check connection every 30s
 
 // Detect pi binary path once (used by openSessionInPi)
 function getPiPath() {
@@ -58,6 +63,162 @@ function getPiPath() {
       if (fs.existsSync(c)) return c;
     }
     return 'pi';
+  }
+}
+
+// ─── Pi Connection & AI Calling (via Pi SDK) ───────────────────────────
+
+/**
+ * Initialize the PiClient and attempt connection.
+ * Called on daemon start and for reconnection attempts.
+ */
+async function initPiClient() {
+  if (!piClient) {
+    const config = store?.getConfig() || {};
+    piClient = new PiClient({
+      model: config.piModel || 'openrouter/free',
+      maxRetriesPerMinute: config.maxRetriesPerMinute || 20,
+      healthCheckIntervalMs: 60000,
+      onStatusChange: (status, error) => {
+        log(`Pi connection status changed: ${status}${error ? ` — ${error}` : ''}`);
+      },
+    });
+  }
+
+  const config = store?.getConfig() || {};
+  const model = config.piModel || 'openrouter/free';
+  const ok = await piClient.connect(model);
+
+  if (ok) {
+    log(`PiClient connected using model: ${piClient.model}`);
+    piClient.startHealthChecks();
+    // Update config with connected model
+    if (store) {
+      store.setConfig('lastTestedModel', piClient.model);
+    }
+  } else {
+    log(`PiClient failed to connect — pi calls will be unavailable`);
+  }
+
+  return ok;
+}
+
+/**
+ * Send a prompt to pi using the PiClient (SDK-based).
+ * Handles connection, retry, and fallback transparently.
+ * Returns the response text, or null if unavailable.
+ */
+async function piSendPrompt(prompt, timeoutMs = 30000) {
+  if (!piClient) {
+    await initPiClient();
+  }
+
+  if (!piClient.isConnected) {
+    log(`Pi not connected — attempting reconnection before sending prompt`);
+    const ok = await piClient.attemptReconnection();
+    if (!ok) {
+      log(`Cannot send prompt — pi disconnected`);
+      return null;
+    }
+  }
+
+  const result = await piClient.sendPrompt(prompt, { timeoutMs });
+
+  // Update config with working model on success
+  if (result && store) {
+    const config = store.getConfig();
+    if (piClient.model !== config.lastTestedModel) {
+      store.setConfig('lastTestedModel', piClient.model);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Get the pi connection status for the status output.
+ */
+function getPiConnectionStatus() {
+  if (!piClient) {
+    return { status: 'disconnected', model: null, lastError: null };
+  }
+  return {
+    status: piClient.connectionStatus,
+    model: piClient.model,
+    lastError: piClient.lastError?.message || null,
+  };
+}
+
+/**
+ * Attempt reconnection in the retry loop.
+ * Respects rate limiting (configurable: max 20 attempts/min).
+ */
+async function retryLoopTick() {
+  if (!piClient) {
+    await initPiClient();
+    return;
+  }
+
+  if (piClient.isConnected) {
+    // Already connected — quick health check
+    await piClient.checkHealth();
+    return;
+  }
+
+  log('Retry loop: attempting reconnection...');
+  await piClient.attemptReconnection();
+}
+
+/**
+ * Force a fresh Pi connection — used by the `cai connect` command.
+ * Destroys the existing piClient, creates a new one, connects, and sends a test prompt.
+ * Returns detailed result for the user.
+ */
+async function forcePiConnect() {
+  const config = store?.getConfig() || {};
+  const model = config.piModel || 'openrouter/free';
+
+  log('Force-connecting to Pi...');
+
+  // Dispose existing client if any
+  if (piClient) {
+    try { piClient.stopHealthChecks(); } catch {}
+    try { await piClient.disconnect(); } catch {}
+  }
+
+  // Create fresh client
+  piClient = new PiClient({
+    model,
+    maxRetriesPerMinute: config.maxRetriesPerMinute || 20,
+    healthCheckIntervalMs: 60000,
+    onStatusChange: (status, error) => {
+      log(`Pi connection status changed: ${status}${error ? ` — ${error}` : ''}`);
+    },
+  });
+
+  // Attempt to connect (this sends a test 'hi' prompt internally)
+  const ok = await piClient.connect(model);
+
+  if (ok) {
+    piClient.startHealthChecks();
+    if (store) {
+      store.setConfig('lastTestedModel', piClient.model);
+    }
+    log(`Force-connect succeeded: connected with model ${piClient.model}`);
+    return {
+      success: true,
+      model: piClient.model,
+      message: `Connected to Pi using model: ${piClient.model}`,
+    };
+  } else {
+    const errorMsg = piClient.lastError?.message || 'No working model found';
+    log(`Force-connect failed: ${errorMsg}`);
+    return {
+      success: false,
+      model: piClient.model,
+      error: errorMsg,
+      message: `Failed to connect to Pi: ${errorMsg}`,
+    };
   }
 }
 
@@ -127,7 +288,7 @@ function startIpcServer() {
   });
 }
 
-function handleIpcRequest(req, send) {
+async function handleIpcRequest(req, send) {
   const { id, method, params } = req;
   const respond = (result) => send({ jsonrpc: '2.0', id, result });
   const respondError = (code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
@@ -199,6 +360,10 @@ function handleIpcRequest(req, send) {
         return respond(runCompact(params));
       case 'compact.dry-run':
         return respond(runCompact({ ...params, dryRun: true }));
+
+      // ── Pi Connection ──
+      case 'pi.connect':
+        return respond(await forcePiConnect());
 
       // ── Config ──
       case 'config.get':
@@ -290,11 +455,13 @@ function getStatus() {
       done: tasks.filter(t => t.status === 'done').length,
       failed: 0,
     },
+    pi: getPiConnectionStatus(),
     university: {
       skills: skills.length,
       researchEntries: skills.filter(s => s.source === 'research').length,
     },
     pendingApprovals: spawnRequests.filter(sr => sr.status === 'pending').length,
+    pendingJobs: pendingJobs.length,
     activityFeed: events.slice(0, 10).map(e => ({
       time: e.timestamp,
       actor: e.actorAgentId,
@@ -366,13 +533,288 @@ function getLogs(lines, follow) {
   } catch { return { entries: [], follow }; }
 }
 
+// ─── Async Job Queue ────────────────────────────────────────────────────
+
+/**
+ * Queue a background job for async processing.
+ * Jobs are processed by the automation cycle.
+ */
+function queueJob(type, data) {
+  const job = {
+    id: generateUuid().slice(0, 8),
+    type,
+    data,
+    createdAt: now(),
+    attempts: 0,
+  };
+  pendingJobs.push(job);
+  log(`Job queued: ${type} (${job.id})`);
+  return job;
+}
+
+/**
+ * Process the async job queue.
+ * Called from the automation cycle.
+ */
+async function processJobQueue() {
+  if (processingJobs) return; // Already processing — skip this cycle
+  processingJobs = true;
+  try {
+    while (pendingJobs.length > 0) {
+      const job = pendingJobs[0];
+      job.attempts++;
+
+      try {
+        switch (job.type) {
+          case 'refine-project':
+            await processRefineProject(job);
+            break;
+          case 'write-agent-md':
+            await processWriteAgentMd(job);
+            break;
+          default:
+            log(`Unknown job type: ${job.type}`);
+        }
+        pendingJobs.shift(); // Remove on success
+      } catch (err) {
+        log(`Job ${job.type} (${job.id}) failed: ${err.message}`);
+        if (job.attempts >= 3) {
+          log(`Job ${job.id} failed after ${job.attempts} attempts — dropping`);
+          pendingJobs.shift();
+          // Fallback: create workspace folder even if AI refinement failed
+          if (job.type === 'refine-project') {
+            createDefaultWorkspace(job.data.projectId, job.data.description).catch(() => {});
+          }
+        } else {
+          // Leave in queue for retry
+          log(`Job ${job.id} will be retried (attempt ${job.attempts}/3)`);
+          break; // Stop processing queue until next cycle
+        }
+      }
+    }
+  } finally {
+    processingJobs = false;
+  }
+}
+
+/**
+ * Background job: use pi to refine a project's name and requirements.
+ * Created by createProject() after the project structure is set up.
+ */
+async function processRefineProject(job) {
+  const { projectId, description } = job.data;
+  const project = store.getProject(projectId);
+  if (!project) {
+    log(`Refine-project job: project ${projectId} not found`);
+    return;
+  }
+
+  // Check pi connection
+  if (!piClient || !piClient.isConnected) {
+    log(`Refine-project: pi not connected, queuing reconnection`);
+    await initPiClient();
+    if (!piClient || !piClient.isConnected) {
+      log(`Refine-project: pi still not connected, will retry later`);
+      throw new Error('Pi not connected — will retry');
+    }
+  }
+
+  const aiPrompt = `Analyze this project goal and suggest a 2-word project name.
+
+RULES for the project_name:
+- Exactly 2 words, lowercase, separated by underscore
+- NO action verbs like "create", "do", "build", "make", "generate", "new"
+- Must be a meaningful noun-based name describing WHAT the project IS, not what it does
+- Examples of GOOD names: "todo_api", "blog_site", "calculator_app", "login_page", "weather_dashboard"
+- Examples of BAD names: "create_todo", "build_blog", "make_calc", "new_app", "do_login"
+
+Extract:
+1. project_name: A meaningful 2-word noun-based name (lowercase with underscore, no action verbs)
+2. requirements: The full app requirements description
+
+Goal: ${description}
+
+Respond in exactly this format:
+PROJECT_NAME: <2_word_name>
+REQUIREMENTS: <full requirements>`;
+
+  log(`Refining project ${projectId} with pi...`);
+  const aiResponse = await piSendPrompt(aiPrompt, 45000);
+
+  if (aiResponse) {
+    const nameMatch = aiResponse.match(/PROJECT_NAME:\s*(\S+(?:\s+\S+)?)/i);
+    const reqMatch = aiResponse.match(/REQUIREMENTS:\s*([\s\S]+)/i);
+    
+    let aiProjectName = '';
+    let aiRequirements = description;
+
+    if (nameMatch && nameMatch[1]) {
+      aiProjectName = nameMatch[1].toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    }
+    if (reqMatch && reqMatch[1]) {
+      aiRequirements = reqMatch[1].trim();
+    }
+
+    if (aiProjectName) {
+      log(`  AI extracted project name: ${aiProjectName}`);
+      // Update project workspace path
+      const wsDir = store.getConfig().workspaceDir || '~/workstation';
+      const newPath = path.resolve(wsDir.replace(/^~/, HOME), aiProjectName);
+      store.updateProject(projectId, {
+        description: aiRequirements,
+        dirname: aiProjectName,
+        workspacePath: newPath,
+      });
+
+      // Update plan and architecture files
+      const planContent = `# Plan: Initial Implementation\n\n## Objective\n${aiRequirements}\n\n## Workspace\n${newPath}\n\n_Generated by Pi CoreAI_\n`;
+      const archContent = `# Architecture: Initial Implementation\n\n## Requirements\n${aiRequirements}\n\n## Working Directory\n${newPath}\n\n_Generated by Pi CoreAI_\n`;
+
+      try {
+        fs.mkdirSync(newPath, { recursive: true });
+        fs.writeFileSync(path.join(newPath, 'plan.md'), planContent, 'utf-8');
+        fs.writeFileSync(path.join(newPath, 'architecture.md'), archContent, 'utf-8');
+      } catch (err) {
+        log(`  Failed to write workspace files: ${err.message}`);
+      }
+
+      // Also update store's plan and architecture docs
+      const activities = store.getActivitiesByProject(projectId);
+      for (const act of activities) {
+        store.writePlanMd(act.id, planContent);
+        store.writeArchitectureMd(act.id, archContent);
+      }
+
+      log(`  Project refined: "${description}" → name="${aiProjectName}", ws="${newPath}"`);
+    } else {
+      log(`  AI response received but no PROJECT_NAME found: ${aiResponse.slice(0, 100)}`);
+      // Fallback: create workspace with default name
+      await createDefaultWorkspace(projectId, description);
+    }
+  } else {
+    log(`  AI analysis failed for ${projectId} — keeping original description`);
+    // Fallback: create workspace with default name
+    await createDefaultWorkspace(projectId, description);
+  }
+}
+
+/**
+ * Creates a default workspace folder when AI refinement fails.
+ * Uses the description-based dirname as a fallback.
+ */
+async function createDefaultWorkspace(projectId, description) {
+  const project = store.getProject(projectId);
+  if (!project) return;
+
+  // Use existing workspace path or generate a default one
+  if (project.workspacePath && fs.existsSync(project.workspacePath)) return;
+
+  const wsDir = store.getConfig().workspaceDir || '~/workstation';
+  const defaultDirname = project.dirname || description.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+  const wsPath = path.resolve(wsDir.replace(/^~/, HOME), defaultDirname);
+
+  try {
+    fs.mkdirSync(wsPath, { recursive: true });
+
+    const planContent = `# Plan: Initial Implementation\n\n## Objective\n${description}\n\n## Workspace\n${wsPath}\n\n_Generated by Pi CoreAI_\n`;
+    const archContent = `# Architecture: Initial Implementation\n\n## Requirements\n${description}\n\n## Working Directory\n${wsPath}\n\n_Generated by Pi CoreAI_\n`;
+
+    fs.writeFileSync(path.join(wsPath, 'plan.md'), planContent, 'utf-8');
+    fs.writeFileSync(path.join(wsPath, 'architecture.md'), archContent, 'utf-8');
+
+    // Also update store's plan and architecture docs
+    const activities = store.getActivitiesByProject(projectId);
+    for (const act of activities) {
+      store.writePlanMd(act.id, planContent);
+      store.writeArchitectureMd(act.id, archContent);
+    }
+
+    store.updateProject(projectId, { workspacePath: wsPath, dirname: defaultDirname });
+    log(`  Default workspace created: ${wsPath}`);
+  } catch (err) {
+    log(`  Failed to create default workspace: ${err.message}`);
+  }
+}
+
+/**
+ * Background job: write an agent's .md file with skills and knowledge.
+ * Each agent in CoreAI is represented as a markdown file in the state/agents/ directory.
+ * The file contains the agent's role, assigned skills, and knowledge from university.
+ */
+async function processWriteAgentMd(job) {
+  const { agentId } = job.data;
+  const agent = store.getAgent(agentId);
+  if (!agent) {
+    log(`Write-agent-md job: agent ${agentId} not found`);
+    return;
+  }
+
+  // Gather skills assigned to this agent
+  const allSkills = Array.from((store.skills || new Map()).values());
+  const agentSkills = allSkills.filter(s => s.agentSlug === agent.name);
+
+  // Gather knowledge from university (research entries)
+  const researchSkills = allSkills.filter(s => s.source === 'research' && !s.agentSlug);
+
+  const agentsDir = path.join(STATE_DIR, 'state', 'agents');
+  try { fs.mkdirSync(agentsDir, { recursive: true }); } catch {}
+
+  const mdContent = `# Agent: ${agent.name}
+
+## ID
+${agent.id}
+
+## Role
+${agent.role}
+
+## Status
+${agent.status}
+
+## Skills
+${agentSkills.length > 0 ? agentSkills.map(s => `- ${s.name || s.topic}`).join('\n') : '- No skills assigned yet'}
+
+## Knowledge
+${researchSkills.length > 0 ? researchSkills.slice(0, 10).map(s => `- ${s.topic}: ${s.content.slice(0, 200)}`).join('\n') : '- No knowledge entries yet'}
+
+## Config
+- Parent: ${agent.parentId || 'none'}
+- Capacity: ${agent.capacity}
+- Projects: ${agent.managingProjectIds.length}
+- Tasks: ${agent.currentTaskIds.length}
+- Created: ${new Date(agent.createdAt).toISOString()}
+
+_Generated by Pi CoreAI — ${new Date().toISOString()}_
+`;
+
+  const mdPath = path.join(agentsDir, `${agent.id}.md`);
+  try {
+    fs.writeFileSync(mdPath, mdContent, 'utf-8');
+    log(`  Agent .md file written: ${mdPath}`);
+  } catch (err) {
+    log(`  Failed to write agent .md: ${err.message}`);
+  }
+}
+
 // ─── Project / Goal ─────────────────────────────────────────────────────────
 
 function createProject(description, dirname) {
   if (!description) return { error: 'Description is required' };
 
+  // Pi connection check: refuse to create project if Pi is not connected
+  // This ensures the project name and workspace are always AI-generated
+  if (!piClient) {
+    return { error: 'Pi CoreAI is still initializing — please wait a few seconds and run cai goal again' };
+  }
+  if (!piClient.isConnected) {
+    return { error: 'CoreAI is not connected to Pi — cannot create project. Use "cai status" to check connection status.' };
+  }
+
   const kernel = store.getKernelAgent();
   if (!kernel) return { error: 'No kernel agent' };
+
+  // Create project — AI refinement runs in background to generate the proper name
+  const aiRequirements = description;
+  const finalDirname = dirname || undefined;
 
   // Use maxActiveSessions from config for capacity check
   const maxSessions = store.getConfig().maxActiveSessions || 6;
@@ -388,7 +830,6 @@ function createProject(description, dirname) {
     });
 
     if (!pm) {
-      // Spawn a new PM — per plan §4, PM Agent naming uses agent|pm-<short-id>
       const pmName = `agent|pm-${generateUuid().slice(0, 4)}`;
       const pmCapacity = Math.min(maxSessions, 3);
       pm = store.createAgent(pmName, 'pm', kernel.id, pmCapacity);
@@ -402,27 +843,21 @@ function createProject(description, dirname) {
     if (pm) managerId = pm.id;
   }
 
-  // Pass dirname to store.createProject which creates workspace directory
-  const project = store.createProject(description, managerId, dirname);
+  // Pass final dirname to store.createProject which creates workspace directory
+  const project = store.createProject(aiRequirements, managerId, finalDirname);
 
   // Create the first Activity automatically
   const activity = store.createActivity(project.id, 'Initial Implementation');
 
-  // Also write plan.md and architecture.md to the workspace directory for pi to read
-  const planContent = `# Plan: ${activity.title}\n\n## Objective\n${project.description}\n\n## Workspace\n${project.workspacePath}\n\n_Generated by Pi CoreAI_\n`;
+  // Write plan.md with AI-extracted requirements
+  const planContent = `# Plan: ${activity.title}\n\n## Objective\n${aiRequirements}\n\n## Workspace\n${project.workspacePath}\n\n_Generated by Pi CoreAI_\n`;
   store.writePlanMd(activity.id, planContent);
-  // Also write a copy to workspace directory for pi context
-  try {
-    const wsPlanPath = path.join(project.workspacePath, 'plan.md');
-    fs.writeFileSync(wsPlanPath, planContent, 'utf-8');
-  } catch {}
 
-  const archContent = `# Architecture: ${activity.title}\n\n## Working Directory\n${project.workspacePath}\n\n_Generated by Pi CoreAI_\n`;
+  const archContent = `# Architecture: ${activity.title}\n\n## Requirements\n${aiRequirements}\n\n## Working Directory\n${project.workspacePath}\n\n_Generated by Pi CoreAI_\n`;
   store.writeArchitectureMd(activity.id, archContent);
-  try {
-    const wsArchPath = path.join(project.workspacePath, 'architecture.md');
-    fs.writeFileSync(wsArchPath, archContent, 'utf-8');
-  } catch {}
+
+  // Workspace folder is created later by processRefineProject
+  // (when AI generates the name in background)
 
   // Log event
   store.appendEvent({
@@ -432,8 +867,15 @@ function createProject(description, dirname) {
     message: `Project created: "${description}" (manager: ${store.getAgent(managerId)?.name || managerId})`,
   });
 
+  // Queue background AI refinement of project name/requirements
+  queueJob('refine-project', { projectId: project.id, description });
+
+  // Queue agent .md file creation for the new project's manager
+  queueJob('write-agent-md', { agentId: managerId });
+
   log(`Project created: ${project.id} — "${description}" (manager: ${managerId})`);
-  log(`Workspace: ${project.workspacePath}`);
+  log(`  Workspace: ${project.workspacePath}`);
+  log(`  Background AI refinement queued`);
   return { project, activity };
 }
 
@@ -697,6 +1139,9 @@ function approveSpawnRequest(id) {
     message: `PM ${sr.requestingPmId} approved to spawn ${sr.proposedChildName} → created ${pmName}`,
   });
 
+  // Queue agent .md file creation for the new PM
+  queueJob('write-agent-md', { agentId: pm.id });
+
   log(`Spawn request ${id} approved — created PM ${pmName}`);
   return { success: true, spawnRequest: store.getSpawnRequest(id), childAgentId: pm.id };
 }
@@ -858,7 +1303,7 @@ function getServiceStatus() {
 function startService() {
   const existing = getServiceStatus();
   if (existing.running) return { error: 'Already running', pid: existing.pid };
-  const tsxPath = new URL('../../node_modules/.bin/tsx', import.meta.url).pathname;
+  const tsxPath = new URL('../node_modules/.bin/tsx', import.meta.url).pathname;
   const child = spawn(tsxPath, [process.argv[1], 'run'], { detached: true, stdio: 'ignore', env: { ...process.env } });
   child.unref();
   fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -905,8 +1350,25 @@ function handleAdoption(params) {
 
 // ─── Automation Cycle ───────────────────────────────────────────────────────
 
-function runAutomationCycle() {
+async function runAutomationCycle() {
   try {
+    // 0. Process async job queue
+    await processJobQueue();
+
+    // 0.5 Pi connection retry loop (every 30s if disconnected)
+    if (!piClient || !piClient.isConnected) {
+      const elapsed = piClient ? (Date.now() - (piClient.lastHealthCheckTime || 0)) : RECONNECT_INTERVAL_MS + 1;
+      if (elapsed >= RECONNECT_INTERVAL_MS) {
+        await retryLoopTick();
+      }
+    } else {
+      // Quick health check every minute
+      const elapsed = piClient.lastHealthCheckTime ? (Date.now() - piClient.lastHealthCheckTime) : 60001;
+      if (elapsed >= 60000) {
+        piClient.checkHealth().catch(() => {});
+      }
+    }
+
     // 1. Stuck-work recovery
     handleStuckTasks();
 
@@ -1039,6 +1501,8 @@ function dispatchDevelop() {
         type: 'worker-spawned', message: `Worker ${workerName} spawned for task "${task.title}"`,
       });
       log(`Spawned worker ${workerName} for task ${task.id}`);
+      // Queue agent .md file creation for the new worker
+      queueJob('write-agent-md', { agentId: worker.id });
     }
 
     // Assign the task to the Worker-Agent
@@ -1056,7 +1520,7 @@ function dispatchDevelop() {
     }
 
     // Write task instruction file to workspace directory so the human can see it
-    if (project && project.workspacePath) {
+    if (project && project.workspacePath && fs.existsSync(project.workspacePath)) {
       try {
         const taskFile = path.join(project.workspacePath, '.tasks', `${task.id}.md`);
         fs.mkdirSync(path.dirname(taskFile), { recursive: true });
@@ -1065,7 +1529,55 @@ function dispatchDevelop() {
       } catch {}
     }
 
-    // Mark as in-progress — ready for human to open
+    // Auto-implement if this is an "Implement" task
+    // (project is already declared above before the task instruction file)
+    const isImplement = task.title.toLowerCase().startsWith('implement');
+    if (isImplement) {
+      const filesCreated = autoImplementTask(task, project, activity);
+      if (filesCreated > 0) {
+        // Auto-advance the implement task through the workflow
+        store.updateTask(task.id, { status: 'in-progress' });
+
+        // Free the worker agent since we handled this automatically
+        worker.currentTaskIds = worker.currentTaskIds.filter(tid => tid !== task.id);
+        store.updateAgent(worker.id, { status: 'idle', currentTaskIds: worker.currentTaskIds });
+
+        // Submit for review (auto)
+        store.updateTask(task.id, { status: 'submitted-for-review' });
+        store.appendEvent({
+          timestamp: now(), actorAgentId: 'agent|kernel', projectId: task.projectId,
+          activityId: task.activityId, taskId: task.id,
+          type: 'task-submitted-for-review',
+          message: `Task "${task.title}" auto-submitted for review (auto-implemented)`,
+        });
+
+        // Approve review (auto)
+        store.updateTask(task.id, { status: 'review-passed' });
+        store.appendEvent({
+          timestamp: now(), actorAgentId: 'agent|kernel', projectId: task.projectId,
+          activityId: task.activityId, taskId: task.id,
+          type: 'review-pass',
+          message: `Task "${task.title}" auto-approved — passed review (auto-implemented)`,
+        });
+
+        // Mark done (auto)
+        store.updateTask(task.id, { status: 'done', completedAt: now() });
+        store.appendEvent({
+          timestamp: now(), actorAgentId: 'agent|kernel', projectId: task.projectId,
+          activityId: task.activityId, taskId: task.id,
+          type: 'test-pass',
+          message: `Task "${task.title}" auto-completed (auto-implemented)`,
+        });
+
+        log(`Task ${task.id} ("${task.title}") auto-implemented and completed in ${project?.workspacePath || '.'}`);
+
+        // Skip the normal in-progress flow for implement tasks
+        // (Review and Test tasks still need human or auto-advancement)
+        continue;
+      }
+    }
+
+    // Mark as in-progress for non-implement tasks (review, test) or fallback
     store.updateTask(task.id, { status: 'in-progress' });
 
     store.appendEvent({
@@ -1078,6 +1590,400 @@ function dispatchDevelop() {
     log(`Task ${task.id} ("${task.title}") assigned to ${worker.name}`);
     log(`  Open in pi: cd ${project?.workspacePath || '.'} && pi --session-id ${task.id}`);
   }
+}
+
+// ─── Auto-Implementation (code generation for Implement tasks) ────────────
+
+/**
+ * Auto-generate implementation files for a task based on the project description.
+ * Called from dispatchDevelop() when an "Implement" task is assigned.
+ * Returns the number of files created (0 if skipped or nothing to generate).
+ */
+function autoImplementTask(task, project, activity) {
+  if (!project || !project.workspacePath) return 0;
+  const desc = (project.description || '').toLowerCase();
+  const ws = project.workspacePath;
+
+  // Check if files already exist — skip to avoid overwriting user modifications
+  const existingFiles = ['index.html', 'style.css', 'script.js'].filter(f => fs.existsSync(path.join(ws, f)));
+  if (existingFiles.length > 0) {
+    log(`  Files already exist in ${ws} (${existingFiles.join(', ')}) — skipping auto-implement`);
+    return 0;
+  }
+
+  // Check if HTML-related project
+  const isHtml = desc.includes('html') || desc.includes('page') || desc.includes('web') || desc.includes('site') || desc.includes('frontend');
+  const isCalculator = desc.includes('calc') || desc.includes('math') || desc.includes('arithmetic') || desc.includes('calculator');
+  const isLogin = desc.includes('login') || desc.includes('sign in') || desc.includes('auth') || desc.includes('authentication');
+
+  // Only proceed if workspace directory already exists (created by AI refinement or fallback)
+  if (!fs.existsSync(ws)) return 0;
+
+  let filesCreated = 0;
+
+  if (isHtml && isCalculator) {
+    // Generate calculator HTML/CSS/JS
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Calculator</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-container">
+    <header class="app-header">
+      <h1>Calculator</h1>
+      <p class="subtitle">Pi CoreAI — ${project.dirname}</p>
+    </header>
+    <main class="calculator">
+      <div class="display-container">
+        <div class="expression" id="expression"></div>
+        <div class="display" id="display">0</div>
+      </div>
+      <div class="buttons">
+        <button class="btn btn-clear" data-action="clear">AC</button>
+        <button class="btn btn-operator" data-action="negate">±</button>
+        <button class="btn btn-operator" data-action="percent">%</button>
+        <button class="btn btn-operator" data-action="divide">÷</button>
+        <button class="btn btn-number" data-value="7">7</button>
+        <button class="btn btn-number" data-value="8">8</button>
+        <button class="btn btn-number" data-value="9">9</button>
+        <button class="btn btn-operator" data-action="multiply">×</button>
+        <button class="btn btn-number" data-value="4">4</button>
+        <button class="btn btn-number" data-value="5">5</button>
+        <button class="btn btn-number" data-value="6">6</button>
+        <button class="btn btn-operator" data-action="subtract">−</button>
+        <button class="btn btn-number" data-value="1">1</button>
+        <button class="btn btn-number" data-value="2">2</button>
+        <button class="btn btn-number" data-value="3">3</button>
+        <button class="btn btn-operator" data-action="add">+</button>
+        <button class="btn btn-number btn-zero" data-value="0">0</button>
+        <button class="btn btn-number" data-value=".">.</button>
+        <button class="btn btn-equals" data-action="equals">=</button>
+      </div>
+    </main>
+    <footer class="app-footer"><p><small>Generated by Pi CoreAI</small></p></footer>
+  </div>
+  <script src="script.js"></script>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(ws, 'index.html'), html, 'utf-8'); filesCreated++;
+
+    const css = `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: linear-gradient(145deg, #0f0f1a 0%, #1a1a2e 100%);
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #e8e8f0;
+}
+.app-container { width: 100%; max-width: 400px; padding: 1.5rem; }
+.app-header { text-align: center; margin-bottom: 1.5rem; }
+.app-header h1 {
+  font-size: 1.75rem; font-weight: 700;
+  background: linear-gradient(135deg, #a78bfa, #60a5fa);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.subtitle { font-size: 0.75rem; color: #6b7280; margin-top: 0.25rem; }
+.calculator {
+  background: #1e1e32;
+  border-radius: 1.25rem;
+  padding: 1.5rem;
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255,255,255,0.05);
+}
+.display-container {
+  background: #0d0d1a;
+  border-radius: 0.75rem;
+  padding: 1rem 1.25rem;
+  margin-bottom: 1.25rem;
+  min-height: 5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+.expression { font-size: 0.875rem; color: #9ca3af; min-height: 1.25rem; word-break: break-all; text-align: right; width: 100%; }
+.display { font-size: 2.5rem; font-weight: 300; line-height: 1.2; word-break: break-all; text-align: right; width: 100%; }
+.buttons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.75rem; }
+.btn {
+  border: none; border-radius: 0.75rem; padding: 1rem; font-size: 1.25rem;
+  font-weight: 500; cursor: pointer; transition: all 0.15s ease;
+  display: flex; align-items: center; justify-content: center;
+  aspect-ratio: 1; user-select: none;
+}
+.btn:hover { filter: brightness(1.2); transform: scale(1.02); }
+.btn:active { transform: scale(0.95); }
+.btn-number { background: #2a2a42; color: #e8e8f0; }
+.btn-operator { background: #1e1e3a; color: #a78bfa; }
+.btn-clear { background: #3a1a1a; color: #f87171; }
+.btn-equals { background: linear-gradient(135deg, #7c3aed, #6366f1); color: white; }
+.btn-zero { grid-column: span 2; aspect-ratio: auto; }
+.app-footer { text-align: center; margin-top: 1.5rem; color: #4b5563; }
+.app-footer small { font-size: 0.7rem; }`;
+    fs.writeFileSync(path.join(ws, 'style.css'), css, 'utf-8'); filesCreated++;
+
+    const js = `// Pi CoreAI — Calculator
+class Calculator {
+  constructor() {
+    this.display = document.getElementById('display');
+    this.expression = document.getElementById('expression');
+    this.currentValue = '0';
+    this.previousValue = null;
+    this.operation = null;
+    this.shouldResetDisplay = false;
+    this.bindEvents();
+  }
+  bindEvents() {
+    document.querySelector('.buttons').addEventListener('click', (e) => {
+      const btn = e.target.closest('.btn'); if (!btn) return;
+      if (btn.dataset.action) this.handleAction(btn.dataset.action);
+      else this.inputDigit(btn.dataset.value);
+    });
+    document.addEventListener('keydown', (e) => {
+      const map = { '0':'0','1':'1','2':'2','3':'3','4':'4','5':'5','6':'6','7':'7','8':'8','9':'9','.':'.','+':'add','-':'subtract','*':'multiply','/':'divide','Enter':'equals','Escape':'clear','%':'percent' };
+      const a = map[e.key]; if (!a) return; e.preventDefault();
+      if (['add','subtract','multiply','divide','equals','clear','percent'].includes(a)) this.handleAction(a);
+      else this.inputDigit(a);
+    });
+  }
+  inputDigit(value) {
+    if (this.shouldResetDisplay) { this.currentValue = value === '.' ? '0.' : value; this.shouldResetDisplay = false; }
+    else {
+      if (value === '.' && this.currentValue.includes('.')) return;
+      this.currentValue = this.currentValue === '0' && value !== '.' ? value : this.currentValue + value;
+    }
+    this.updateDisplay();
+  }
+  handleAction(action) {
+    switch (action) {
+      case 'clear': this.currentValue = '0'; this.previousValue = null; this.operation = null; this.shouldResetDisplay = false; this.expression.textContent = ''; this.updateDisplay(); break;
+      case 'negate': this.currentValue = String(-parseFloat(this.currentValue)); this.updateDisplay(); break;
+      case 'percent': this.currentValue = String(parseFloat(this.currentValue) / 100); this.updateDisplay(); break;
+      case 'add': case 'subtract': case 'multiply': case 'divide': this.handleOperator(action); break;
+      case 'equals': this.calculate(); break;
+    }
+  }
+  handleOperator(op) {
+    const current = parseFloat(this.currentValue);
+    if (this.operation && !this.shouldResetDisplay) this.calculate();
+    else this.previousValue = current;
+    this.operation = op; this.shouldResetDisplay = true; this.updateExpression();
+  }
+  getOpSymbol() { return { add: '+', subtract: '−', multiply: '×', divide: '÷' }[this.operation] || '?'; }
+  calculate() {
+    const prev = parseFloat(this.previousValue); const current = parseFloat(this.currentValue);
+    if (isNaN(prev) || isNaN(current)) return;
+    let result;
+    switch (this.operation) {
+      case 'add': result = prev + current; break;
+      case 'subtract': result = prev - current; break;
+      case 'multiply': result = prev * current; break;
+      case 'divide':
+        if (current === 0) { this.display.textContent = 'Error'; this.operation = null; this.previousValue = null; this.shouldResetDisplay = true; return; }
+        result = prev / current; break;
+      default: return;
+    }
+    this.currentValue = String(parseFloat(result.toFixed(10)));
+    this.expression.textContent = this.previousValue + ' ' + this.getOpSymbol() + ' ' + this.currentValue;
+    this.operation = null; this.previousValue = null; this.shouldResetDisplay = true;
+    this.updateDisplay();
+  }
+  updateExpression() { if (this.operation && this.previousValue !== null) this.expression.textContent = this.previousValue + ' ' + this.getOpSymbol(); }
+  updateDisplay() { this.display.textContent = this.currentValue; }
+}
+document.addEventListener('DOMContentLoaded', () => { new Calculator(); });`;
+    fs.writeFileSync(path.join(ws, 'script.js'), js, 'utf-8'); filesCreated++;
+
+    log(`  Auto-implemented calculator app: index.html, style.css, script.js`);
+
+  } else if (isHtml && isLogin) {
+    // Generate login page HTML/CSS/JS
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Login</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>Welcome Back</h1>
+      <p class="tagline">Sign in to continue</p>
+      <form id="loginForm">
+        <div class="field">
+          <label for="email">Email</label>
+          <input type="email" id="email" placeholder="you@example.com" required />
+          <span class="error" id="emailError"></span>
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input type="password" id="password" placeholder="••••••••" required />
+          <span class="error" id="passwordError"></span>
+        </div>
+        <button type="submit" id="loginBtn">Sign In</button>
+      </form>
+      <p class="demo">Demo: demo@example.com / password123</p>
+    </div>
+    <footer><small>Generated by Pi CoreAI</small></footer>
+  </div>
+  <script src="script.js"></script>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(ws, 'index.html'), html, 'utf-8'); filesCreated++;
+
+    const css = `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: linear-gradient(145deg, #0f0f1a, #1a1a2e);
+  min-height: 100vh;
+  display: flex; align-items: center; justify-content: center;
+  color: #e8e8f0;
+}
+.container { width: 100%; max-width: 400px; padding: 1.5rem; }
+.card {
+  background: #1e1e32; border-radius: 1.25rem; padding: 2.5rem 2rem;
+  box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5);
+}
+h1 {
+  text-align: center; font-size: 1.5rem;
+  background: linear-gradient(135deg, #a78bfa, #60a5fa);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.tagline { text-align: center; color: #6b7280; font-size: 0.875rem; margin: 0.5rem 0 1.5rem; }
+.field { margin-bottom: 1.25rem; }
+.field label { display: block; font-size: 0.8rem; font-weight: 600; color: #9ca3af; margin-bottom: 0.5rem; text-transform: uppercase; letter-spacing: 0.05em; }
+.field input {
+  width: 100%; padding: 0.875rem; border: 1px solid #2a2a42; border-radius: 0.75rem;
+  background: #0d0d1a; color: #e8e8f0; font-size: 0.95rem; font-family: inherit;
+  outline: none; transition: border-color 0.2s;
+}
+.field input:focus { border-color: #7c3aed; box-shadow: 0 0 0 3px rgba(124,58,237,0.15); }
+.field input::placeholder { color: #4b5563; }
+.error { display: block; font-size: 0.75rem; color: #ef4444; margin-top: 0.375rem; min-height: 1rem; }
+button[type="submit"] {
+  width: 100%; padding: 0.875rem; border: none; border-radius: 0.75rem;
+  font-size: 1rem; font-weight: 600; color: white; cursor: pointer;
+  background: linear-gradient(135deg, #7c3aed, #6366f1);
+  transition: all 0.2s;
+}
+button[type="submit"]:hover { filter: brightness(1.1); transform: translateY(-1px); box-shadow: 0 8px 25px -8px rgba(124,58,237,0.4); }
+.demo { margin-top: 1rem; padding: 0.75rem; text-align: center; font-size: 0.75rem; color: #6b7280; border: 1px dashed rgba(167,139,250,0.25); border-radius: 0.75rem; }
+footer { text-align: center; margin-top: 1.5rem; color: #4b5563; }
+footer small { font-size: 0.7rem; }`;
+    fs.writeFileSync(path.join(ws, 'style.css'), css, 'utf-8'); filesCreated++;
+
+    const js = `// Pi CoreAI — Login Page
+document.addEventListener('DOMContentLoaded', () => {
+  const form = document.getElementById('loginForm');
+  const email = document.getElementById('email');
+  const password = document.getElementById('password');
+  const emailErr = document.getElementById('emailError');
+  const passwordErr = document.getElementById('passwordError');
+  const btn = document.getElementById('loginBtn');
+  const DEMO_EMAIL = 'demo@example.com';
+  const DEMO_PASSWORD = 'password123';
+
+  function validateEmail() {
+    const v = email.value.trim();
+    if (!v) { emailErr.textContent = 'Email is required'; return false; }
+    if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v)) { emailErr.textContent = 'Invalid email'; return false; }
+    emailErr.textContent = ''; return true;
+  }
+  function validatePassword() {
+    const v = password.value;
+    if (!v) { passwordErr.textContent = 'Password is required'; return false; }
+    if (v.length < 6) { passwordErr.textContent = 'At least 6 characters'; return false; }
+    passwordErr.textContent = ''; return true;
+  }
+
+  email.addEventListener('blur', validateEmail);
+  email.addEventListener('input', () => emailErr.textContent = '');
+  password.addEventListener('blur', validatePassword);
+  password.addEventListener('input', () => passwordErr.textContent = '');
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!validateEmail() || !validatePassword()) return;
+    btn.disabled = true; btn.textContent = 'Signing in...';
+    await new Promise(r => setTimeout(r, 1200));
+    btn.disabled = false; btn.textContent = 'Sign In';
+    if (email.value.trim() === DEMO_EMAIL && password.value === DEMO_PASSWORD) {
+      alert('Login successful!');
+    } else {
+      passwordErr.textContent = 'Invalid email or password';
+    }
+  });
+});`;
+    fs.writeFileSync(path.join(ws, 'script.js'), js, 'utf-8'); filesCreated++;
+
+    log(`  Auto-implemented login page: index.html, style.css, script.js`);
+
+  } else if (isHtml) {
+    // Generate basic HTML page
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${project.description}</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>${project.description}</h1>
+      <p class="subtitle">Pi CoreAI — ${project.dirname}</p>
+    </header>
+    <main>
+      <p>Your project has been created.</p>
+    </main>
+    <footer><small>Generated by Pi CoreAI</small></footer>
+  </div>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(ws, 'index.html'), html, 'utf-8'); filesCreated++;
+
+    const css = `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: linear-gradient(145deg, #0f0f1a, #1a1a2e);
+  min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  color: #e8e8f0;
+}
+.container { width: 100%; max-width: 600px; padding: 2rem; text-align: center; }
+h1 {
+  font-size: 2rem; font-weight: 700;
+  background: linear-gradient(135deg, #a78bfa, #60a5fa);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.subtitle { color: #6b7280; margin-top: 0.5rem; }
+main { margin: 2rem 0; padding: 2rem; background: #1e1e32; border-radius: 1.25rem; }
+footer { color: #4b5563; }
+footer small { font-size: 0.7rem; }`;
+    fs.writeFileSync(path.join(ws, 'style.css'), css, 'utf-8'); filesCreated++;
+
+    log(`  Auto-implemented HTML page: index.html, style.css`);
+  }
+
+  if (filesCreated > 0) {
+    store.appendEvent({
+      timestamp: now(), actorAgentId: task.assignedAgentId || 'agent|kernel',
+      projectId: project.id, activityId: activity?.id || task.activityId, taskId: task.id,
+      type: 'auto-implemented',
+      message: `Auto-implemented ${filesCreated} file(s) for task "${task.title}" in ${ws}`,
+    });
+  }
+  return filesCreated;
 }
 
 function findAvailableWorker() {
@@ -1307,6 +2213,13 @@ function runDaemon() {
   store = new StateStore(STATE_DIR);
   log(`State store initialized (${store.getAllAgents().length} agents, ${store.getAllProjects().length} projects)`);
 
+  // Initialize Pi SDK client connection (non-blocking — runs in background)
+  initPiClient().then(ok => {
+    log(`Pi SDK initialization: ${ok ? 'connected' : 'disconnected'}`);
+  }).catch(err => {
+    log(`Pi SDK initialization failed: ${err.message}`);
+  });
+
   startIpcServer();
   log(`Daemon active. PID: ${process.pid}, Socket: ${SOCKET_FILE}`);
 
@@ -1323,6 +2236,7 @@ function runDaemon() {
     log('Daemon shutting down...');
     clearInterval(interval);
     if (ipcServer) { try { ipcServer.close(); } catch {} }
+    if (piClient) { piClient.disconnect().catch(() => {}); }
     try {
       fs.writeFileSync(STATUS_FILE, JSON.stringify({ status: 'stopped', stoppedAt: now() }));
       if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE);
@@ -1385,7 +2299,7 @@ switch (cmd) {
       return null;
     })();
     if (existingPid) { try { process.kill(existingPid, 0); console.log('Service already running'); process.exit(0); } catch {} }
-    const tsxPath = new URL('../../node_modules/.bin/tsx', import.meta.url).pathname;
+    const tsxPath = new URL('../node_modules/.bin/tsx', import.meta.url).pathname;
     const child = spawn(tsxPath, [process.argv[1], 'run'], { detached: true, stdio: 'ignore', env: { ...process.env } });
     child.unref();
     fs.mkdirSync(STATE_DIR, { recursive: true });

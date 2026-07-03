@@ -344,8 +344,8 @@ export class StateStore {
     const wsDir = this.resolveHome(this.config.workspaceDir || '~/workstation');
     const projectDir = path.join(wsDir, dirName);
 
-    // Create workspace directory
-    fs.mkdirSync(projectDir, { recursive: true });
+    // Workspace directory is created later by processRefineProject
+    // (AI generates the folder name in background)
 
     const project: ProjectData = {
       id,
@@ -467,7 +467,7 @@ export class StateStore {
 
   // ─── Tasks ───────────────────────────────────────────────────────────────
 
-  createTask(activityId: string, projectId: string, title: string, description: string): TaskData {
+  createTask(activityId: string, projectId: string, title: string, description: string, model?: string): TaskData {
     const id = generateTaskId(title);
     const task: TaskData = {
       id,
@@ -477,6 +477,7 @@ export class StateStore {
       description,
       status: 'pending',
       assignedAgentId: null,
+      model: model || null,
       attemptCount: 0,
       reviewFeedback: [],
       testFeedback: null,

@@ -14,7 +14,6 @@ pids
 
 # Dependency directories
 node_modules/
-jspm_packages/
 
 # Optional npm cache directory
 .npm
@@ -22,17 +21,9 @@ jspm_packages/
 # Optional eslint cache
 .eslintcache
 
-# Optional Stylelint cache
-.stylelintcache
-
-# Microbundle cache
-.体积
-
-# Output directory of TypeScript compiler / build artifacts
+# Output directory / build artifacts
 dist/
 build/
-.next/
-out/
 
 # dotenv environment variable files
 .env
@@ -41,22 +32,7 @@ out/
 .env.test.local
 .env.production.local
 
-# Serverless Webpack directories
-.webpack/
-
-# Bundler caches
-.parcel-cache
-.cache/
-
-# IDEs and editors
-.idea/
-.vscode/
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
+# Vim swap files (essential for your workflow) and OS files
 *.sw?
-
-# Operating system files
 .DS_Store
 Thumbs.db

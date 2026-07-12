@@ -7,7 +7,7 @@
  * Commands:
  *   status                  Live htop-style dashboard
  *   goal "<text>"            Create a new Project (direct, no add subcommand)
- *   projects                 Browse Projects (↑/↓ navigate, enter drill in)
+ *   project                  List all Projects (or `project clear` to clear)
  *   activities               Tree/list view of Activities
  *   sessions [--project <id>] List sessions
  *   approve <id>             Approve a pending spawn request
@@ -28,6 +28,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as net from 'node:net';
+import * as readline from 'node:readline';
 
 const HOME = os.homedir();
 const STATE_DIR = path.join(HOME, '.pi', 'extensions', 'pi-coreai');
@@ -88,8 +89,18 @@ function sendIpcRequest(method, params = {}, customTimeoutMs = 0) {
 
 function formatTimestamp(ts) {
   if (!ts) return '-';
-  return new Date(ts).toISOString().replace('T', ' ').slice(0, 19);
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+
+/** Format a Date to local time string (HH:MM) */
+function formatLocalTime(d) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+
 
 function formatDuration(startMs, endMs) {
   if (!startMs) return '-';
@@ -220,13 +231,6 @@ async function sampleCpu() {
   } catch { return null; }
 }
 
-function getResourceMeterColor(pct) {
-  if (pct == null) return '';
-  if (pct >= 85) return _RED;
-  if (pct >= 60) return _YLW;
-  return _GRN;
-}
-
 // ─── Width-Aware Layout ────────────────────────────────────────────────────
 
 function getTermWidth() {
@@ -244,57 +248,105 @@ function sectionDivider(label, cols) {
   return `  ${bold(cyan(labelStr))}${dim('─'.repeat(sepLen))}`;
 }
 
-function renderColoredBar(segments, width) {
-  const total = segments.reduce((s, seg) => s + seg.count, 0);
-  const inner = Math.max(4, width - 2);
-  if (total === 0) return `${dim('[')}${dim('·'.repeat(inner))}${dim(']')}`;
+// ─── Vintage Solid Block Progress Bar ───────────────────────────────────────
+// Design spec: █ (U+2588) for filled, ░ (U+2591) for incomplete
+// Incomplete ░ uses Dark Gray ANSI 237 per spec §4
+// Color profiles: monochrome │ dynamic-threshold │ segmented-spectrum
 
-  const allocs = segments
-    .filter(seg => seg.count > 0)
-    .map(seg => ({
-      color: seg.color || '',
-      raw: (seg.count / total) * inner,
-      floor: Math.floor((seg.count / total) * inner),
-    }));
+const _INCOMPLETE_GRAY = '\x1b[38;5;237m';  // Dark Gray for incomplete ░ blocks
+const _GREEN_LOW = '\x1b[38;5;82m';          // Neon Green (0-50%)
+const _AMBER_MID = '\x1b[38;5;214m';         // Amber Yellow (51-80%)
+const _RED_HIGH = '\x1b[38;5;196m';          // Bright Red (81-100%)
 
-  let used = allocs.reduce((s, a) => s + a.floor, 0);
-  let remainder = inner - used;
-  allocs.sort((a, b) => (b.raw - b.floor) - (a.raw - a.floor));
-  for (let i = 0; i < remainder && i < allocs.length; i++) allocs[i].floor++;
-
-  let bar = '';
-  for (const a of allocs) {
-    if (a.floor <= 0) continue;
-    bar += a.color + '█'.repeat(a.floor) + _R;
+/**
+ * Progress bar class with "Vintage Solid Block" design.
+ * Reusable — create instances with fixed width & mode, then call `render(pct)`.
+ *
+ * Modes:
+ *   'monochrome' – filled cells use a single color (pass via fillColor)
+ *   'threshold'  – the whole bar shifts color by percentage (green→amber→red)
+ *   'spectrum'   – each filled cell individually colored by its position
+ */
+class ProgressBar {
+  constructor(width = 10, mode = 'monochrome', fillColor = null) {
+    this.width = width;
+    this.mode = mode;
+    this.fillColor = fillColor;
   }
 
-  if (bar.replace(/\x1b\[[0-9;]*m/g, '').length < inner) {
-    const visible = bar.replace(/\x1b\[[0-9;]*m/g, '').length;
-    bar += dim('░'.repeat(Math.max(0, inner - visible)));
+  /**
+   * Render the bar as a string with ANSI escapes.
+   * @param {number|null} pct - 0–100 percentage, or null for all-empty
+   * @param {object} [opts] - Optional per-call overrides
+   * @param {string} [opts.mode] - 'monochrome' | 'threshold' | 'spectrum'
+   * @param {string} [opts.fillColor] - Override fill color (monochrome mode)
+   * @returns {string} e.g. "[████░░]" with ANSI color
+   */
+  render(pct, opts = {}) {
+    const mode = opts.mode || this.mode;
+    const fillColor = opts.fillColor || this.fillColor;
+    const width = this.width;
+
+    if (pct == null) {
+      return `${dim('[')}${_INCOMPLETE_GRAY}${'░'.repeat(width)}${_R}${dim(']')}`;
+    }
+
+    const filled = Math.max(0, Math.min(width, Math.round((pct / 100) * width)));
+    let bar = '';
+
+    for (let i = 0; i < width; i++) {
+      if (i < filled) {
+        // Filled block — use █
+        if (mode === 'threshold') {
+          bar += this._thresholdColor(pct) + '█' + _R;
+        } else if (mode === 'spectrum') {
+          bar += this._spectrumColor(i, width) + '█' + _R;
+        } else {
+          // Monochrome (default)
+          bar += (fillColor || '') + '█' + _R;
+        }
+      } else {
+        // Incomplete block — use ░ in dark gray per spec
+        bar += _INCOMPLETE_GRAY + '░' + _R;
+      }
+    }
+
+    return `${dim('[')}${bar}${dim(']')}`;
   }
 
-  return `${dim('[')}${bar}${dim(']')}`;
+  /** Dynamic threshold: whole bar shifts by percentage value */
+  _thresholdColor(pct) {
+    if (pct <= 50) return _GREEN_LOW;
+    if (pct <= 80) return _AMBER_MID;
+    return _RED_HIGH;
+  }
+
+  /** Segmented spectrum: each cell colored by its index ratio */
+  _spectrumColor(index, total) {
+    const ratio = index / total;
+    if (ratio < 0.33) return _GREEN_LOW;
+    if (ratio < 0.66) return _AMBER_MID;
+    return _RED_HIGH;
+  }
 }
 
-function renderResourceBar(pct, width) {
-  const inner = Math.max(4, width - 2);
-  if (pct == null) return dim('[') + dim('·'.repeat(inner)) + dim(']');
-  const fill = Math.max(0, Math.min(inner, Math.round((pct / 100) * inner)));
-  const empty = inner - fill;
-  const color = getResourceMeterColor(pct);
-  return `${dim('[')}${color}${'█'.repeat(fill)}${_R}${dim('░'.repeat(empty))}${dim(']')}`;
-}
+// Pre-built renderers for the dashboard
+const _cpuBar = new ProgressBar(4, 'monochrome', _RED);
+const _memBar = new ProgressBar(4, 'monochrome', _BLU);
+const _diskBar = new ProgressBar(4, 'monochrome', _GRN);
+const _taskBar = new ProgressBar(6, 'monochrome', _GRN);
 
 // ─── Dashboard Builder ─────────────────────────────────────────────────────
 
 function buildDashboard(status, systemStats) {
   const lines = [];
   const cols = getTermWidth();
-  const isNarrow = cols < 80;
-  const barW = Math.max(10, cols - 8);
+  const barW = Math.min(24, Math.max(16, Math.floor(cols * 0.2)));
 
-  // ─── Header ──
-  const hdrText = ` Pi CoreAI — Live Dashboard `;
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  HEADER
+  // ═══════════════════════════════════════════════════════════════════════════
+  const hdrText = ` Pi CoreAI — Status `;
   const hdrPadL = Math.floor((cols - 4 - hdrText.length) / 2);
   const hdrPadR = cols - 4 - hdrText.length - hdrPadL;
   lines.push(`╔${'═'.repeat(cols - 2)}╗`);
@@ -302,140 +354,131 @@ function buildDashboard(status, systemStats) {
   lines.push(`╚${'═'.repeat(cols - 2)}╝`);
   lines.push('');
 
-  // ─── Daemon Status + System Load (merged one line) ──
+  // ─── Daemon + Pi Status line ──
   const daemonOK = !!status.daemon?.running;
-  const icon = daemonOK ? green('●') : red('●');
-  const statusLabel = daemonOK ? green('Running') : red('Stopped');
-  const uptimeSecs = daemonOK && status.daemon.startedAt
-    ? Math.floor((Date.now() - status.daemon.startedAt) / 1000) : 0;
-  const pidStr = status.daemon?.pid ? `PID ${status.daemon.pid}` : '-';
-  const upStr = uptimeSecs > 0 ? `Uptime ${formatUptime(uptimeSecs)}` : '';
-  const daemonLeft = `  ${icon} ${bold('Daemon')} ${statusLabel}  │ ${pidStr}  ${upStr}`;
-
-  let sysRight = '';
-  if (systemStats) {
-    const parts = [];
-    if (systemStats.cpuPercent != null)
-      parts.push(`${bold('CPU')} ${renderResourceBar(systemStats.cpuPercent, 10)} ${bold(formatPercent(systemStats.cpuPercent))}`);
-    if (systemStats.memory)
-      parts.push(`${bold('RAM')} ${renderResourceBar(systemStats.memory.percentage, 10)} ${bold(formatPercent(systemStats.memory.percentage))} ${dim(`${formatBytes(systemStats.memory.used)}/${formatBytes(systemStats.memory.total)}`)}`);
-    if (systemStats.disk)
-      parts.push(`${bold('DSK')} ${renderResourceBar(systemStats.disk.percentage, 10)} ${bold(formatPercent(systemStats.disk.percentage))} ${dim(`${formatBytes(systemStats.disk.used)}/${formatBytes(systemStats.disk.total)}`)}`);
-    if (systemStats.loadAvg)
-      parts.push(`${dim('Load')} ${bold(formatPercent(systemStats.loadAvg.one))} ${formatPercent(systemStats.loadAvg.five)} ${formatPercent(systemStats.loadAvg.fifteen)} ${dim('1/5/15m')}`);
-    sysRight = parts.join('  ');
-  }
-
-  if (sysRight) {
-    const gap = Math.max(2, cols - stripAnsi(daemonLeft).length - stripAnsi(sysRight).length - 2);
-    lines.push(`${daemonLeft}${' '.repeat(gap)}${sysRight}`);
-  } else {
-    lines.push(daemonLeft);
-  }
-
-  if (daemonOK && status.daemon?.socketPath) {
-    const sock = status.daemon.socketPath;
-    lines.push(`  ${dim('Socket')} ${dim(sock.length > cols - 14 ? '…' + sock.slice(-cols + 17) : sock)}`);
-  }
-
-  // ─── Pi Connection Status ──
+  const daemonIcon = daemonOK ? green('●') : red('●');
+  const daemonLabel = daemonOK ? green('Running') : red('Stopped');
   const pi = status.pi || {};
   const piIcon = pi.status === 'connected' ? green('●') : pi.status === 'checking' ? yellow('●') : red('●');
   const piLabel = pi.status === 'connected' ? green(pi.status) : pi.status === 'checking' ? yellow(pi.status) : red(pi.status);
-  lines.push(`  ${piIcon} ${bold('Pi SDK')} ${piLabel}${pi.model ? ` ${dim(pi.model)}` : ''}${pi.lastError ? `  ${red('⚠')} ${dim(pi.lastError)}` : ''}`);
+  lines.push(`  ${daemonIcon} ${bold('Daemon')} ${daemonLabel}  │  ${piIcon} ${bold('Pi')} ${piLabel}${pi.model ? ` ${dim(pi.model)}` : ''}${pi.lastError ? `  ${red('⚠')} ${dim(pi.lastError)}` : ''}`);
   lines.push('');
 
-  // ─── Agent Hierarchy ──
-  // Per plan §4: Show agent name (agent|kernel, agent|html, agent|bash), never "Worker"
-  // Color: kernel=red, PM=blue, workers=green
-  lines.push(sectionDivider('Agent Hierarchy', cols));
-  const chart = status.orgChart;
-  if (chart?.kernel) {
-    const k = chart.kernel;
-    // Kernel in RED
-    lines.push(`  ${_RED}${bold(k.name)}${_R} ${statusDot(k.status)}  ${bold(k.projectCount)}/${k.maxProjects} ${dim('projects')}`);
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  SECTION 1: System Info (one line, micro bars at height 8px)
+  // ═══════════════════════════════════════════════════════════════════════════
+  lines.push(sectionDivider('System Info', cols));
 
-    // PM Agents in BLUE
-    for (const pm of chart.pmChildren || []) {
-      const pmConnector = isNarrow ? '├ ' : '├─';
-      lines.push(`  │ ${pmConnector} ${_BLU}${bold(pm.name)}${_R} ${statusDot(pm.status)}  ${bold(pm.projectCount)}/${pm.maxProjects} ${dim('projects')}  ${dim(pm.taskCount > 0 ? `${pm.taskCount} tasks` : '')}`);
+  const uni = status.university || {};
+  const skillsCount = uni.skills || 0;
+  const researchCount = uni.researchEntries || 0;
+  const uniStr = `${green('●')} ${bold(String(skillsCount))} ${dim('skills')}  ${cyan('●')} ${bold(String(researchCount))} ${dim('research')}`;
 
-      // Workers under PM — names only, no "worker" label
-      for (const w of pm.workers || []) {
-        const wConnector = isNarrow ? '├ ' : '├─';
-        lines.push(`  │ │ ${wConnector} ${_GRN}${bold(w.name)}${_R} ${statusDot(w.status)}  ${dim(w.taskCount > 0 ? `${w.taskCount} tasks` : 'idle')}`);
-      }
-    }
+  const ss = systemStats || {};
+  const cpuPct = ss.cpuPercent;
+  const mem = ss.memory;
+  const disk = ss.disk;
+  const load = ss.loadAvg;
 
-    // Direct workers under kernel — names only
-    for (const w of chart.directWorkers || []) {
-      const wConnector = isNarrow ? '├ ' : '├─';
-      lines.push(`  │ ${wConnector} ${_GRN}${bold(w.name)}${_R} ${statusDot(w.status)}  ${dim(w.taskCount > 0 ? `${w.taskCount} tasks` : 'idle')}`);
-    }
+  const cpuBar = _cpuBar.render(cpuPct);
+  const cpuLabel = cpuPct != null ? `${formatPercent(cpuPct)}` : 'N/A';
+  const cpuStr = `${_RED}●${_R} CPU ${cpuBar} ${cpuLabel}`;
 
-    if ((chart.pmChildren || []).length === 0 && (chart.directWorkers || []).length === 0) {
-      lines.push(`  │ ${dim('No agents yet')}`);
-    }
-  } else {
-    lines.push(`  ${dim('No agent hierarchy data')}`);
+  const memBar = mem ? _memBar.render(mem.percentage) : _memBar.render(null);
+  const memLabel = mem ? `${formatBytes(mem.used)}/${formatBytes(mem.total)}` : 'N/A';
+  const memStr = `${_BLU}●${_R} RAM ${memBar} ${memLabel}`;
+
+  const diskBar = disk ? _diskBar.render(disk.percentage) : _diskBar.render(null);
+  const diskLabel = disk ? `${formatBytes(disk.used)}/${formatBytes(disk.total)}` : 'N/A';
+  const diskStr = `${_GRN}●${_R} DISK ${diskBar} ${diskLabel}`;
+
+  const loadStr = `${green('●')} LOAD ${load ? `${load.one.toFixed(1)}/${load.five.toFixed(1)}/${load.fifteen.toFixed(1)}` : 'N/A'}`;
+
+  lines.push(`  ${uniStr}  │  ${cpuStr}  │  ${memStr}  │  ${diskStr}  │  ${loadStr}`);
+  lines.push('');
+
+  // ─── Automation Status Warning (when Pi is disconnected and work is waiting) ──
+  if (status.automationPaused) {
+    const pendingWorkCount = (status.tasks?.pending || 0) + (status.tasks?.inProgress || 0) + (status.tasks?.review || 0) + (status.tasks?.test || 0);
+    lines.push(`  ${red('●')} ${bold(red('Automation Paused'))}  ${dim('Pi is not connected — tasks are not being processed')}`);
+    lines.push(`      ${red('⚠')} ${pendingWorkCount} pending/in-progress task(s) waiting  ${dim('→')}  ${bold('cai connect')} ${dim('to resume')}`);
+    lines.push('');
   }
-  lines.push('');
 
-  // ─── Projects ──
-  lines.push(sectionDivider('Projects', cols));
-  const p = status.projects || {};
-  lines.push(`  ${dim('Total')} ${bold(String(p.total))}  │  ${green('●')} ${bold(String(p.active))} ${dim('active')}`);
-  lines.push('');
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  SECTION 2: Daily Info (one line)
+  // ═══════════════════════════════════════════════════════════════════════════
+  lines.push(sectionDivider('Daily Info', cols));
 
-  // ─── Tasks ──
+  const pj = status.projects || {};
+  const activeList = pj.activeList || [];
+  const totalActivities = activeList.reduce((s, proj) => s + ((proj.activities || []).length), 0);
+
   const t = status.tasks || {};
-  lines.push(sectionDivider('Tasks', cols));
-  const taskSegs = [
-    { count: t.pending || 0, color: _YLW },
-    { count: t.inProgress || 0, color: _CYN },
-    { count: t.review || 0, color: _MAG },
-    { count: t.test || 0, color: _BLU },
-    { count: t.done || 0, color: _GRN },
-    { count: t.failed || 0, color: _RED },
-  ];
-  lines.push(`  ${renderColoredBar(taskSegs, barW)}`);
-  lines.push(`  ${yellow(t.pending || 0)} ${dim('pending')}  ${cyan(t.inProgress || 0)} ${dim('in-progress')}  ${magenta(t.review || 0)} ${dim('review')}  ${blue(t.test || 0)} ${dim('test')}  ${green(t.done || 0)} ${dim('done')}  ${red(t.failed || 0)} ${dim('failed')}`);
+
+  // Calculate total tasks across all statuses
+  const taskDone = t.done || 0;
+  const taskTotal = (t.done || 0) + (t.test || 0) + (t.review || 0) + (t.pending || 0) + (t.inProgress || 0);
+  const donePct = taskTotal > 0 ? (taskDone / taskTotal) * 100 : 0;
+
+  // Build parts
+  const parts = [];
+
+  // Today's summary
+  if (status.summaryDoneToday) {
+    parts.push(`${green('✓')} ${status.summaryDoneToday}`);
+  }
+
+  // Projects
+  parts.push(`${bold('P')} ${pj.total || 0}/${pj.active || 0}`);
+
+  // Activities
+  parts.push(`${bold('A')} ${totalActivities || 0}`);
+
+  // Tasks done/total with single green progress bar
+  if (taskTotal > 0) {
+    const taskBar = _taskBar.render(donePct);
+    parts.push(`${green('●')} ${bold(String(taskDone))}/${taskTotal} ${dim('tasks')} ${taskBar}`);
+  }
+
+  // Stuck tasks
+  const stuck = status.stuckTasks || {};
+  if (stuck.count > 0) {
+    parts.push(`${red('⚠')} ${stuck.count} stuck`);
+  }
+
+  lines.push(`  ${parts.join('  │  ')}`);
   lines.push('');
 
-  // ─── Activity Feed ──
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  SECTION 3: Activity Feed (recent events)
+  // ═══════════════════════════════════════════════════════════════════════════
   lines.push(sectionDivider('Activity Feed', cols));
-  if (status.activityFeed?.length) {
-    const feedLimit = isNarrow ? 4 : 8;
-    for (const a of status.activityFeed.slice(0, feedLimit)) {
-      const timeStr = a.time ? new Date(a.time).toLocaleTimeString() : '';
-      const eColor = eventColor(a.type);
-      const aMsg = (a.message || '');
-      const prefix = `  ${dim(timeStr)}  ${eColor ? `${eColor}[${a.type}]${_R}` : `[${a.type}]`}`;
-      const prefixLen = stripAnsi(prefix).length;
-      const maxMsgLen = Math.max(10, cols - prefixLen - 3);
-      const clippedMsg = aMsg.length > maxMsgLen ? aMsg.slice(0, maxMsgLen - 3) + '…' : aMsg;
-      lines.push(`${prefix} ${clippedMsg}`);
+
+  const feed = (status.activityFeed || []).slice(0, 5);
+  if (feed.length > 0) {
+    lines.push('');
+    for (const e of feed) {
+      const time = e.time ? formatLocalTime(new Date(e.time)) : '';
+      const actor = e.actor ? e.actor.slice(-16) : '?';
+      const eColor = eventColor(e.type);
+      const msg = e.message || e.type || '';
+      lines.push(`  ${dim(time)} ${eColor}●${_R} ${dim(actor)} ${msg.slice(0, Math.min(msg.length, cols - 40))}`);
     }
+    lines.push('');
   } else {
     lines.push(`  ${dim('No recent activity')}`);
+    lines.push('');
   }
-  lines.push('');
 
-  // ─── Pending Approvals ──
+  // ─── Pending Approvals (brief, only if any) ──
   if (status.pendingApprovals > 0) {
-    lines.push(sectionDivider(yellow('⚠ Pending Approvals'), cols));
-    lines.push(`  ${yellow(`● ${status.pendingApprovals} approval(s) awaiting Kernel decision`)}`);
-    lines.push(`  ${dim('Approve:')} ${bold('cai approve <id>')}  ${dim('Deny:')} ${bold('cai deny <id>')}`);
-    lines.push(' ');
+    lines.push(`  ${yellow('●')} ${bold(String(status.pendingApprovals))} pending approval(s)  ${dim('cai approve <id> || cai deny <id>')}`);
+    lines.push('');
   }
-
-  // ─── University ──
-  lines.push(sectionDivider('University', cols));
-  lines.push(`  ${dim('Skills')} ${bold(String(status.university?.skills || 0))}  │  ${dim('Research')} ${bold(String(status.university?.researchEntries || 0))}`);
-  lines.push('');
 
   // ─── Footer ──
-  const footerNow = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const footerNow = formatTimestamp(new Date());
   const footerText = `Last updated: ${footerNow}  │  Press ${bold('q')} to quit  │  Ctrl+C to exit`;
   lines.push(`  ${dim('─'.repeat(Math.max(2, cols - 4)))}`);
   lines.push(`  ${dim(footerText)}`);
@@ -448,17 +491,11 @@ function buildDashboard(status, systemStats) {
 async function cmdStatus(options = {}) {
   if (options.once || !process.stdout.isTTY) {
     try {
-      const [status, cpuPercent] = await Promise.all([
+      const [status, systemStats] = await Promise.all([
         sendIpcRequest('status'),
-        sampleCpu(),
+        sampleSystemStats(),
       ]);
-      const stats = {
-        loadAvg: getLoadAverage(),
-        memory: getMemoryInfo(),
-        disk: getDiskInfo(STATE_DIR),
-        cpuPercent,
-      };
-      console.log(buildDashboard(status, stats));
+      console.log(buildDashboard(status, systemStats));
     } catch (err) {
       if (err.message.includes('Daemon not running')) {
         console.log('Daemon not running. Use `cai start` to start it.');
@@ -514,20 +551,20 @@ async function cmdStatus(options = {}) {
   process.on('SIGINT', () => { leave(); process.exit(0); });
   process.on('SIGTERM', () => { leave(); process.exit(0); });
 
+  // Cache system stats between cycles (updated every 4 cycles = every ~8s)
+  let cacheSystemStats = null;
+  let cacheTicks = 0;
+
   while (running) {
     if (sigwinch) { sigwinch = false; }
     try {
-      const [status, cpuPercent] = await Promise.all([
+      const [status, systemStats] = await Promise.all([
         sendIpcRequest('status'),
-        sampleCpu(),
+        cacheTicks % 4 === 0 ? sampleSystemStats() : (cacheSystemStats || sampleSystemStats()),
       ]);
-      const stats = {
-        loadAvg: getLoadAverage(),
-        memory: getMemoryInfo(),
-        disk: getDiskInfo(STATE_DIR),
-        cpuPercent,
-      };
-      const output = buildDashboard(status, stats);
+      if (cacheTicks % 4 === 0) cacheSystemStats = systemStats;
+      cacheTicks++;
+      const output = buildDashboard(status, systemStats);
       process.stdout.write('\x1b[H');
       process.stdout.write('\x1b[J');
       process.stdout.write(output + '\n');
@@ -545,6 +582,16 @@ async function cmdStatus(options = {}) {
   }
 
   leave();
+}
+
+async function sampleSystemStats() {
+  const [cpuPercent, loadAvg, memory, disk] = await Promise.all([
+    sampleCpu(),
+    getLoadAverage(),
+    getMemoryInfo(),
+    getDiskInfo('/'),
+  ]);
+  return { cpuPercent, loadAvg, memory, disk };
 }
 
 async function cmdProjects() {
@@ -571,6 +618,42 @@ async function cmdProjects() {
   }
 }
 
+async function cmdProjectsClear() {
+  console.log(`${yellow('⚠')} This will clear ALL projects, activities, and tasks from CoreAI state.`);
+  console.log(`  ${dim('Workspace directories on disk will NOT be deleted.')}`);
+  console.log('');
+
+  // Double-check with user (use readline to properly manage stdin)
+  if (process.stdout.isTTY && process.stdin.isTTY) {
+    console.log('Are you sure? Type "yes" to confirm:');
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const answer = await new Promise((resolve) => {
+      rl.once('line', (line) => {
+        resolve(line.trim().toLowerCase());
+      });
+    });
+    rl.close();
+    if (answer !== 'yes') {
+      console.log('Cancelled.');
+      return;
+    }
+  }
+
+  try {
+    console.log('Clearing all projects, activities, and tasks...');
+    const result = await sendIpcRequest('projects.clear');
+    console.log(`${green('✓')} Cleared ${result.clearedProjects} project(s), ${result.clearedActivities} activity(ies), ${result.clearedTasks} task(s)`);
+    if (result.workspacePaths?.length > 0) {
+      console.log(`  ${dim('Workspace directories (left on disk):')}`);
+      for (const wp of result.workspacePaths) {
+        console.log(`    ${wp}`);
+      }
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
 async function cmdGoal(description, dirname) {
   if (!description) {
     console.log('Usage: cai goal "<description>" [--dirname <folder_name>]');
@@ -583,19 +666,16 @@ async function cmdGoal(description, dirname) {
     if (result.error) { console.error('Error:', result.error); return; }
     const project = result.project;
     console.log(`${green('✓')} Project created: ${bold(project.id)}`);
-    console.log(`  "${project.description}"`);
+    console.log(`  "${description}"`);
     console.log(`  Manager: ${project.managerAgentId}`);
     if (project.workspacePath) {
-      console.log(`  Workspace: ${cyan(project.workspacePath)}`);
-    }
-    if (result.activity) {
-      console.log(`  Initial Activity: ${result.activity.id} — "${result.activity.title}"`);
+      console.log(`  ${dim('Workspace being prepared:')} ${dim(project.workspacePath)}`);
     }
     console.log('');
-    console.log(`  ${dim('Go to workspace:')} cd ${project.workspacePath || '.'}`);
-    console.log(`  ${dim('Open in pi:')} cd ${project.workspacePath || '.'} && pi --session-id ${result.activity?.id || ''}`);
-    console.log(`  ${dim('View:')} cai projects`);
-    console.log(`  ${dim('Activities:')} cai activities`);
+    console.log(`  ${yellow('⚙')} Project is being set up in the background...`);
+    console.log(`  ${dim('Activities and tasks will appear once setup completes.')}`);
+    console.log(`  ${dim('Check progress with:')} ${bold('cai status --once')}`);
+    console.log(`  ${dim('Workspace ready in:')} ${bold('cai status --once')} ${dim('then cd to the shown path')}`);
   } catch (err) {
     console.error('Error:', err.message);
   }
@@ -725,6 +805,98 @@ async function cmdGoalList() {
       console.log(`  ${p.status === 'active' ? green('●') : dim('✓')} ${bold(p.id)}  "${p.description}"  ${dim(`[${p.status}]`)}`);
       console.log(`    ${dim('Tasks:')} ${p.tasksDone}/${p.tasksTotal} done  ${dim('Activities:')} ${p.activityCount}`);
       console.log('');
+    }
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdSkillsList() {
+  try {
+    const data = await sendIpcRequest('skills.list');
+    const summary = data.summary || {};
+    const skills = data.skills || [];
+    const subjects = data.subjects || [];
+
+    console.log(`${bold(cyan('Skills & Knowledge'))}`);
+    console.log(`${dim('─'.repeat(40))}`);
+    console.log(`  ${green('●')} Total: ${bold(String(summary.total))} entries  (${bold(String(summary.skills))} skills, ${bold(String(summary.subjects))} subjects)`);
+    console.log(`  ${dim('Categories:')} ${Object.entries(summary.byCategory || {}).map(([k, v]) => `${k}(${v})`).join(', ')}`);
+    console.log(`  ${dim('Sources:')} ${Object.entries(summary.bySource || {}).map(([k, v]) => `${k}(${v})`).join(', ')}`);
+    console.log('');
+
+    if (skills.length > 0) {
+      console.log(`${bold('General Skills')}  ${dim(`(${skills.length})`)}`);
+      for (const s of skills.slice(0, 20)) {
+        const usage = s.usageCount > 0 ? ` ${dim(`[used ${s.usageCount}x]`)}` : '';
+        console.log(`  ${green('●')} ${bold(s.topic)}  ${dim(`[${s.category}]`)}${usage}`);
+        if (s.contentPreview) {
+          console.log(`    ${dim(s.contentPreview.replace(/\n/g, ' ').slice(0, 100))}`);
+        }
+      }
+      if (skills.length > 20) console.log(`  ${dim(`... and ${skills.length - 20} more skills`)}`);
+      console.log('');
+    }
+
+    if (subjects.length > 0) {
+      console.log(`${bold('Skill Subjects (Tech + Domain)')}  ${dim(`(${subjects.length})`)}`);
+      for (const s of subjects.slice(0, 15)) {
+        const usage = s.usageCount > 0 ? ` ${dim(`[used ${s.usageCount}x]`)}` : '';
+        console.log(`  ${cyan('●')} ${bold(s.topic)}${usage}`);
+        if (s.contentPreview) {
+          console.log(`    ${dim(s.contentPreview.replace(/\n/g, ' ').slice(0, 100))}`);
+        }
+      }
+      if (subjects.length > 15) console.log(`  ${dim(`... and ${subjects.length - 15} more subjects`)}`);
+      console.log('');
+    }
+
+    if (skills.length === 0 && subjects.length === 0) {
+      console.log(`  ${dim('No skills yet. Run a project and let University gather knowledge.')}`);
+      console.log('');
+    }
+
+    console.log(`${dim('Commands:')}`);
+    console.log(`  ${bold('cai skills dedupe')}    ${dim('Consolidate legacy duplicate skills')}`);
+    console.log(`  ${bold('cai skills dedupe --dry-run')}  ${dim('Preview deduplication without making changes')}`);
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
+}
+
+async function cmdSkillsDedupe(options = {}) {
+  try {
+    const dryRun = options.dryRun || false;
+    console.log(dryRun ? `${yellow('Preview')} ${dim('Skills deduplication (dry-run)')}` : `${yellow('⚙')} Running skills deduplication...`);
+    console.log(dim('Consolidating legacy review/test lesson files into meaningful skills...'));
+    console.log('');
+
+    const result = await sendIpcRequest('skills.dedupe', { dryRun });
+
+    if (result.removed > 0) {
+      console.log(`  ${green('●')} ${bold(String(result.removed))} ${dim('duplicate files to be')} ${dryRun ? dim('removed') : green('removed')}`);
+    }
+    if (result.merged > 0) {
+      console.log(`  ${green('●')} ${bold(String(result.merged))} ${dim('groups merged into consolidated skills')}`);
+    }
+    if (result.created > 0) {
+      console.log(`  ${green('●')} ${bold(String(result.created))} ${dim('new skills created from singletons')}`);
+    }
+
+    if (result.details?.length > 0) {
+      console.log('');
+      console.log(dim('Details:'));
+      const detailsToShow = dryRun ? result.details.slice(0, 20) : result.details.slice(-10);
+      for (const d of detailsToShow) {
+        console.log(`  ${dim('•')} ${d}`);
+      }
+      if (result.details.length > detailsToShow.length) {
+        console.log(`  ${dim(`... and ${result.details.length - detailsToShow.length} more items`)}`);
+      }
+    }
+
+    if (result.removed === 0 && result.merged === 0) {
+      console.log(`  ${green('✓')} No duplicates found — skills are already clean.`);
     }
   } catch (err) {
     console.error('Error:', err.message);
@@ -870,7 +1042,7 @@ async function cmdLogs(options = {}) {
 async function cmdConnect() {
   console.log('Connecting to Pi...');
   try {
-    const result = await sendIpcRequest('pi.connect');
+    const result = await sendIpcRequest('pi.connect', {}, 120000); // 120s timeout for full connect cycle
     if (result.success) {
       console.log(`  ${green('✓')} ${result.message}`);
       console.log(`  ${dim('Model:')} ${cyan(result.model)}`);
@@ -886,6 +1058,254 @@ async function cmdConnect() {
       return;
     }
     console.error(`  ${red('✗')} Error: ${err.message}`);
+  }
+}
+
+async function cmdModels() {
+  try {
+    const models = await sendIpcRequest('pi.models');
+    const config = await sendIpcRequest('config.get');
+    const defaultModel = config.piModel || 'openrouter/free';
+
+    if (!models || models.length === 0) {
+      console.log(`  ${yellow('No models returned from Pi. Please ensure Pi is connected.')}`);
+      return;
+    }
+
+    if (!process.stdout.isTTY || !process.stdin.isTTY) {
+      console.log(`${bold(cyan('Available Pi Models:'))}\n`);
+      for (const m of models) {
+        const id = typeof m === 'string' ? m : m.id;
+        const display = formatModelDisplay(m);
+        if (id === defaultModel) {
+          console.log(`  ${green('●')} ${bold(display)}  ${green('(default)')}`);
+        } else {
+          console.log(`    ${display}`);
+        }
+      }
+      console.log(`\nTo change the default model, use:`);
+      console.log(`  cai config set piModel <model-name>`);
+      return;
+    }
+
+    /**
+     * Format model display: use provider from object, or reverse "provider/model-name"
+     * to "model-name | provider". Also handles "model-name [provider]" bracket format.
+     */
+    function formatModelDisplay(m) {
+      // New format: { id, provider } object from SDK
+      if (typeof m === 'object' && m != null) {
+        if (m.provider) {
+          return `${m.id} | ${m.provider}`;
+        }
+        return m.id;
+      }
+      // Legacy string format: reverse "provider/model-name" (e.g. "openai/gpt-oss-120b")
+      const slashIdx = m.indexOf('/');
+      if (slashIdx > 0) {
+        const provider = m.slice(0, slashIdx);
+        const name = m.slice(slashIdx + 1);
+        return `${name} | ${provider}`;
+      }
+      // Legacy: "model-name [provider]" bracket format as fallback
+      const match = m.match(/^(.+?)\s*\[(.+?)\]$/);
+      if (match) {
+        return `${match[1].trim()} | ${match[2].trim()}`;
+      }
+      return m;
+    }
+
+    // Interactive Mode
+    let searchTerm = '';
+    let selectedIndex = 0;
+    let filteredModels = [...models];
+
+    // Raw mode setup
+    const stdin = process.stdin;
+    const stdout = process.stdout;
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+    const { emitKeypressEvents } = await import('node:readline');
+    emitKeypressEvents(stdin);
+
+    const LIST_HEIGHT = 15; // Max models shown in viewport
+
+    const HIDE_CURSOR = '\x1b[?25l';
+    const SHOW_CURSOR = '\x1b[?25h';
+    const ERASE_LINE  = '\x1b[2K\r';
+
+    function cleanup() {
+      stdout.write(SHOW_CURSOR);
+      stdin.setRawMode(false);
+      stdin.pause();
+      stdin.removeAllListeners('keypress');
+    }
+
+    function getModelId(m) {
+      return typeof m === 'string' ? m : m.id;
+    }
+
+    function buildLines() {
+      filteredModels = models.filter(m => {
+        const id = getModelId(m);
+        const provider = (typeof m === 'object' && m != null) ? (m.provider || '') : '';
+        return id.toLowerCase().includes(searchTerm.toLowerCase()) ||
+               provider.toLowerCase().includes(searchTerm.toLowerCase());
+      });
+      if (selectedIndex >= filteredModels.length) {
+        selectedIndex = Math.max(0, filteredModels.length - 1);
+      }
+
+      const lines = [];
+      lines.push(`${bold(cyan('Select Default Pi Model'))}`);
+      lines.push(`${dim('Type to search, ↑/↓ to navigate, Enter to select, Esc to cancel.')}`);
+      lines.push(`Search: ${bold(searchTerm)}█`);
+      lines.push('');
+
+      if (filteredModels.length === 0) {
+        lines.push(`  ${yellow('No matching models found.')}`);
+      } else {
+        let start = 0;
+        if (selectedIndex >= LIST_HEIGHT - 3) {
+          start = selectedIndex - (LIST_HEIGHT - 3);
+        }
+        const viewport = filteredModels.slice(start, start + LIST_HEIGHT);
+
+        for (let i = 0; i < viewport.length; i++) {
+          const m = viewport[i];
+          const id = getModelId(m);
+          const display = formatModelDisplay(m);
+          const actualIndex = start + i;
+          const isSelected = actualIndex === selectedIndex;
+          const isCurrentDefault = id === defaultModel;
+
+          const prefix = isSelected ? ` ${green('▶')} ` : '   ';
+          let lineText = `${prefix}${isSelected ? bold(green(display)) : display}`;
+          if (isCurrentDefault) lineText += ` ${dim('(current default)')}`;
+          lines.push(lineText);
+        }
+
+        if (filteredModels.length > viewport.length) {
+          lines.push(`  ${dim(`... and ${filteredModels.length - viewport.length} more (${filteredModels.length} total)`)}`);
+        }
+      }
+      return lines;
+    }
+
+    let renderedLineCount = 0;
+
+    function render() {
+      const lines = buildLines();
+
+      // Move cursor up to start of previously rendered block and overwrite each line in-place.
+      // This avoids the "blank flash" of erase-then-redraw.
+      let out = '';
+      if (renderedLineCount > 0) {
+        out += `\x1b[${renderedLineCount}A`; // move cursor up N lines
+      }
+      for (const line of lines) {
+        out += ERASE_LINE + line + '\n';
+      }
+      // If the new render is shorter than the previous one, erase leftover lines below.
+      for (let i = lines.length; i < renderedLineCount; i++) {
+        out += ERASE_LINE + '\n';
+      }
+      // Move cursor back up above any leftover blank lines we just emitted.
+      if (lines.length < renderedLineCount) {
+        out += `\x1b[${renderedLineCount - lines.length}A`;
+      }
+
+      stdout.write(out);
+      renderedLineCount = lines.length;
+    }
+
+    // Hide cursor and do first render
+    stdout.write(HIDE_CURSOR);
+    render();
+
+    return new Promise((resolve) => {
+      stdin.on('keypress', async (char, key) => {
+        if (!key) return;
+
+        if (key.ctrl && key.name === 'c') {
+          cleanup();
+          stdout.write('\n');
+          resolve();
+          return;
+        }
+
+        if (key.name === 'escape') {
+          cleanup();
+          // Erase rendered UI block cleanly
+          if (renderedLineCount > 0) {
+            stdout.write(`\x1b[${renderedLineCount}A\x1b[J`);
+          }
+          console.log('Selection cancelled.');
+          resolve();
+          return;
+        }
+
+        if (key.name === 'return') {
+          cleanup();
+          if (filteredModels.length > 0) {
+            const selectedModel = filteredModels[selectedIndex];
+            const selectedId = getModelId(selectedModel);
+            try {
+              await sendIpcRequest('config.set', { key: 'piModel', value: selectedId });
+              // Erase rendered UI block cleanly
+              if (renderedLineCount > 0) {
+                stdout.write(`\x1b[${renderedLineCount}A\x1b[J`);
+              }
+              console.log(`✓ Default model set to: ${bold(cyan(selectedModel))}`);
+              console.log(`Try connecting now: cai connect`);
+            } catch (err) {
+              console.error(`Error saving config: ${err.message}`);
+            }
+          } else {
+            console.log('No model selected.');
+          }
+          resolve();
+          return;
+        }
+
+        if (key.name === 'up') {
+          if (filteredModels.length > 0) {
+            selectedIndex = (selectedIndex - 1 + filteredModels.length) % filteredModels.length;
+          }
+          render();
+          return;
+        }
+
+        if (key.name === 'down') {
+          if (filteredModels.length > 0) {
+            selectedIndex = (selectedIndex + 1) % filteredModels.length;
+          }
+          render();
+          return;
+        }
+
+        if (key.name === 'backspace') {
+          searchTerm = searchTerm.slice(0, -1);
+          selectedIndex = 0;
+          render();
+          return;
+        }
+
+        // Add character if it is a printable key
+        if (char && char.length === 1 && char.charCodeAt(0) >= 32) {
+          searchTerm += char;
+          selectedIndex = 0;
+          render();
+        }
+      });
+    });
+  } catch (err) {
+    if (err.message.includes('Daemon not running')) {
+      console.log('Daemon not running. Start it with: cai start');
+      return;
+    }
+    console.error('Error fetching available models:', err.message);
   }
 }
 
@@ -912,41 +1332,87 @@ function cmdCompletion() {
 # Pi CoreAI — bash completion for \`cai\` CLI
 # Generated by \`cai completion\`
 # Source this file or add to ~/.bashrc:
-#   eval "\$(cai completion)"
+#   eval "\\$(cai completion)"
 
 _cai_completions()
 {
     local cur prev words cword
-    _init_completion -s || return
 
-    local commands="status goal projects activities sessions connect agents university task compact approve deny spawn-requests start stop restart logs config init help"
-    local status_opts="--once -1"
+    # Use _init_completion if available, otherwise fall back to manual parsing
+    if declare -F _init_completion &>/dev/null; then
+        _init_completion -s || return
+    else
+        COMPREPLY=()
+        cur="\${COMP_WORDS[COMP_CWORD]}"
+        prev="\${COMP_WORDS[COMP_CWORD-1]}"
+        words=("\${COMP_WORDS[@]}")
+        cword=\$COMP_CWORD
+    fi
+
+    # All top-level commands (including aliases)
+    local commands="status st goal project activities activity sessions session connect model models agents agent a skills skill university uni u task compact c approve deny spawn-requests requests pending start stop restart logs log config init completion help"
+
+    # Per-command options
+    local status_opts="--once"
     local goal_opts="--dirname"
     local sessions_opts="--project --id --open"
     local university_opts="--run"
     local compact_opts="--dry-run --older-than"
     local logs_opts="--follow -f"
-    local config_opts="set"
-    local config_keys="budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl maxActiveSessions workspaceDir piModel lastTestedModel maxRetriesPerMinute"
-    local task_opts="submit"
+    local config_sub="set"
+    local config_keys="piModel lastTestedModel maxRetriesPerMinute maxActiveSessions pmProjectLimit workspaceDir budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl"
+    local task_sub="submit approve done"
 
+    # Position 1: complete top-level command
     if [[ \$cword -eq 1 ]]; then
         COMPREPLY=(\$(compgen -W "\${commands}" -- "\${cur}"))
         return
     fi
 
-    case "\${words[1]}" in
-        status|st) COMPREPLY=(\$(compgen -W "\${status_opts}" -- "\${cur}")) ;;
-        sessions|session) COMPREPLY=(\$(compgen -W "\${sessions_opts}" -- "\${cur}")) ;;
-        university|uni|u) COMPREPLY=(\$(compgen -W "\${university_opts}" -- "\${cur}")) ;;
-        compact|c) COMPREPLY=(\$(compgen -W "\${compact_opts}" -- "\${cur}")) ;;
-        logs|log) COMPREPLY=(\$(compgen -W "\${logs_opts}" -- "\${cur}")) ;;
+    # Position 2+: complete sub-commands / flags
+    local cmd="\${words[1]}"
+    case "\${cmd}" in
+        status|st)
+            COMPREPLY=(\$(compgen -W "\${status_opts}" -- "\${cur}"))
+            ;;
+        goal)
+            COMPREPLY=(\$(compgen -W "\${goal_opts}" -- "\${cur}"))
+            ;;
+        sessions|session)
+            COMPREPLY=(\$(compgen -W "\${sessions_opts}" -- "\${cur}"))
+            ;;
+        university|uni|u)
+            COMPREPLY=(\$(compgen -W "\${university_opts}" -- "\${cur}"))
+            ;;
+        compact|c)
+            COMPREPLY=(\$(compgen -W "\${compact_opts}" -- "\${cur}"))
+            ;;
+        logs|log)
+            COMPREPLY=(\$(compgen -W "\${logs_opts}" -- "\${cur}"))
+            ;;
         config)
             if [[ \$cword -eq 2 ]]; then
-                COMPREPLY=(\$(compgen -W "\${config_opts}" -- "\${cur}"))
+                COMPREPLY=(\$(compgen -W "\${config_sub}" -- "\${cur}"))
             elif [[ \$cword -eq 3 && "\${words[2]}" == "set" ]]; then
                 COMPREPLY=(\$(compgen -W "\${config_keys}" -- "\${cur}"))
             fi
+            ;;
+        task)
+            if [[ \$cword -eq 2 ]]; then
+                COMPREPLY=(\$(compgen -W "\${task_sub}" -- "\${cur}"))
+            fi
+            ;;
+        approve|deny)
+            if command -v cai \&>/dev/null \&\& [[ -S ~/.pi/extensions/pi-coreai/daemon.sock ]]; then
+                local requests
+                requests=\$(cai spawn-requests 2>/dev/null | grep -oP 'sr-[a-z0-9-]+' | head -5)
+                if [[ -n "\$requests" ]]; then
+                    COMPREPLY=(\$(compgen -W "\${requests}" -- "\${cur}"))
+                fi
+            fi
+            ;;
+        skills|skill|connect|model|models|project|activities|activity|agents|agent|a|spawn-requests|requests|pending|start|stop|restart|init|completion|help)
+            COMPREPLY=()
             ;;
         *) COMPREPLY=() ;;
     esac
@@ -1056,7 +1522,7 @@ async function main() {
     case 'st': {
       const flags = {};
       for (let i = 1; i < args.length; i++) {
-        if (args[i] === '--once' || args[i] === '-1') flags.once = true;
+        if (args[i] === '--once') flags.once = true;
       }
       await cmdStatus(flags);
       break;
@@ -1081,10 +1547,15 @@ async function main() {
       break;
     }
 
-    case 'projects':
-    case 'project':
-      await cmdProjects();
+    case 'project': {
+      const sub = args[1];
+      if (sub === 'clear') {
+        await cmdProjectsClear();
+      } else {
+        await cmdProjects();
+      }
       break;
+    }
 
     case 'activities':
     case 'activity':
@@ -1109,14 +1580,19 @@ async function main() {
           // Execute pi in the workspace directory
           const { spawnSync } = await import('node:child_process');
           const sessionId = flags.open;
-          const result = spawnSync('pi', ['--session-id', sessionId], {
+          const spawnArgs = ['--session-id', sessionId];
+          if (detail.task && detail.task.model) {
+            spawnArgs.push('--model', detail.task.model);
+          }
+          const result = spawnSync('pi', spawnArgs, {
             cwd: detail.workspaceDir,
             stdio: 'inherit',
             shell: true,
           });
           if (result.error) {
             console.error(`Error opening pi: ${result.error.message}`);
-            console.log(`Try manually: cd ${detail.workspaceDir} && pi --session-id ${sessionId}`);
+            const modelFlag = detail.task && detail.task.model ? ` --model ${detail.task.model}` : '';
+            console.log(`Try manually: cd ${detail.workspaceDir} && pi --session-id ${sessionId}${modelFlag}`);
           }
           console.log(`\n${dim('Session closed.')}`);
         } else {
@@ -1137,11 +1613,30 @@ async function main() {
       break;
     }
 
+    case 'model':
+    case 'models': {
+      await cmdModels();
+      break;
+    }
+
     case 'agents':
     case 'agent':
     case 'a':
       await cmdAgents();
       break;
+
+    case 'skills': {
+      const sub = args[1];
+      if (sub === 'list' || sub === 'ls') {
+        await cmdSkillsList();
+      } else if (sub === 'dedupe' || sub === 'deduplicate' || sub === 'dedup') {
+        const dryRun = args[2] === '--dry-run';
+        await cmdSkillsDedupe({ dryRun });
+      } else {
+        await cmdSkillsList();
+      }
+      break;
+    }
 
     case 'university':
     case 'uni':
@@ -1253,11 +1748,15 @@ Pi CoreAI — cai CLI (v2, file-based)
 Usage:
   cai status [--once]           Live dashboard (htop-style, q to quit)
   cai goal "<text>"              Create a new Project from goal text
-  cai projects                   List all Projects
+  cai project                    List all Projects
+  cai project clear              Clear all Projects, Activities and Tasks
   cai activities                 Activity Tree/List view
   cai connect                    Force Pi connection (sends test prompt)
+  cai model (or models)          Interactive model search & selection
   cai sessions [--project <id>]  List sessions
   cai agents                     Agent hierarchy (kernel=red, PM=blue, worker-agents=green)
+  cai skills                     Show skills & knowledge summary
+  cai skills dedupe              Deduplicate legacy skill files
   cai university [--run]         University status & analysis
   cai compact [--dry-run]        Archive, dedup, prune
   cai task submit <id>           Submit task for review

@@ -14,6 +14,8 @@ import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-c
 
 const SOCKET_FILE = `${os.homedir()}/.pi/extensions/pi-coreai/daemon.sock`;
 
+const dim = (s: string) => s;
+
 /** Notify the coreai daemon of an autopilot adoption via IPC. */
 function notifyDaemon(piObjectId: string): Promise<void> {
   return new Promise((resolve) => {

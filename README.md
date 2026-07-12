@@ -177,5 +177,5 @@ All CoreAI state lives under `~/.pi/extensions/pi-coreai/`:
 - **Runtime**: Node.js + TypeScript (ESM modules)
 - **IPC**: Unix domain socket (`net` module) with JSON-RPC 2.0
 - **Storage**: Per-record JSON files, NDJSON event log, Markdown docs — **no database**
-- **Service supervision**: systemd (Linux) / launchd (macOS)
-- **TUI**: Raw ANSI terminal renderer, full-width htop-style
+- **Service supervision**: systemd (Linux)
+- **TUI**: Raw ANSI terminal renderer, full-width htop-style, Vintage Solid Block progress bars

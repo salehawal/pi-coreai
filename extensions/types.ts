@@ -122,19 +122,36 @@ export interface TaskData {
   completedAt: number | null;
 }
 
-// ─── Skill (skill|<skillname>) ─────────────────────────────────────────────
+// ─── Skill & Skill Subject (skill|<skillname>, skill-subject|<tech>_<domain>) ─
+
+/**
+ * Skill type:
+ * - 'skill': General, reusable across projects (e.g. html, css, rest_api)
+ * - 'skill-subject': Technology + domain specific (e.g. fastify_ecommerce, react_dashboard)
+ */
+export type SkillType = 'skill' | 'skill-subject';
 
 export type SkillSource = 'research' | 'failure-derived';
 
 export interface SkillData {
   id: string;
-  /** skill|<skillname> — e.g. skill|html, skill|php */
+  /** skill|<skillname> or skill-subject|<name> */
   name: string;
   agentSlug: string | null;
   topic: string;
+  kind: SkillType;
+  /** e.g. 'frontend', 'backend', 'database', 'devops', 'general' */
+  category: string;
+  /** Keywords for matching/finding this skill */
+  keywords: string[];
+  /** How many projects/tasks reference this skill */
+  usageCount: number;
+  /** Project IDs that use this skill (for subjects: specific projects) */
+  projectsUsing: string[];
   source: SkillSource;
   content: string;
   createdAt: number;
+  updatedAt: number;
 }
 
 // ─── SpawnRequest (approval-gated sub-PM) ─────────────────────────────────
@@ -196,6 +213,8 @@ export interface CoreAIConfig {
   aseelReferenceUrl: string;
   /** Max active projects (sessions) the kernel/PM can manage at once */
   maxActiveSessions: number;
+  /** Max active projects a PM agent can handle */
+  pmProjectLimit: number;
   /** Default workspace directory for project output files */
   workspaceDir: string;
   /** Selected pi model for AI calls (e.g. 'openrouter/free', 'google/gemini-3.5-flash') */
@@ -217,6 +236,7 @@ export const DEFAULT_CONFIG: CoreAIConfig = {
   retryCapPerTask: 3,
   aseelReferenceUrl: 'https://raw.githubusercontent.com/salehawal/aseel/main/prompt.md',
   maxActiveSessions: 6,
+  pmProjectLimit: 3,
   workspaceDir: '~/workstation',
   piModel: 'openrouter/free',
   lastTestedModel: '',

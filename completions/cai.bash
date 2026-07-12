@@ -5,43 +5,52 @@
 #   source completions/cai.bash
 #   or
 #   eval "$(cai completion)"
-#   or copy to /etc/bash_completion.d/cai
+#   or copy to ~/.local/share/bash-completion/completions/cai
 
 _cai_completions()
 {
     local cur prev words cword
-    _init_completion -s || return
 
-    # List of all cai commands
-    local commands="status goal projects activities sessions agents university compact task approve deny spawn-requests start stop restart logs config init help"
+    # Use _init_completion if available, otherwise fall back to manual parsing
+    if declare -F _init_completion &>/dev/null; then
+        _init_completion -s || return
+    else
+        COMPREPLY=()
+        cur="${COMP_WORDS[COMP_CWORD]}"
+        prev="${COMP_WORDS[COMP_CWORD-1]}"
+        words=("${COMP_WORDS[@]}")
+        cword=$COMP_CWORD
+    fi
 
-    # List of flags for each command
-    local status_opts="--once -1"
-    local goal_opts="--dirname -h --help"
+    # ── All top-level commands (including aliases) ──
+    local commands="status st goal projects project activities activity sessions session connect model models agents agent a university uni u task compact c approve deny spawn-requests requests pending start stop restart logs log config init completion help"
+
+    # ── Per-command options ──
+    local status_opts="--once"
+    local goal_opts="--dirname"
     local sessions_opts="--project --id --open"
     local university_opts="--run"
     local compact_opts="--dry-run --older-than"
     local logs_opts="--follow -f"
-    local config_opts="set"
-    local config_keys="budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl maxActiveSessions workspaceDir"
-    local task_opts="submit"
-    local approve_opts=""
-    local deny_opts=""
-    local help_opts=""
+    local config_sub="set"
+    local config_keys="piModel lastTestedModel maxRetriesPerMinute maxActiveSessions pmProjectLimit workspaceDir budgetCapTokens budgetCapCost approvalPolicy reviewStrictness testStrictness retryCapPerTask aseelReferenceUrl"
+    local task_sub="submit approve done"
+    local connect_opts=""
+    local model_opts=""
 
-    # If no command yet, complete with command names
+    # ── Position 1: complete top-level command ──
     if [[ $cword -eq 1 ]]; then
         COMPREPLY=($(compgen -W "${commands}" -- "${cur}"))
         return
     fi
 
-    # Complete options based on the current command
-    case "${words[1]}" in
+    # ── Position 2+: complete sub-commands / flags ──
+    local cmd="${words[1]}"
+    case "${cmd}" in
         status|st)
             COMPREPLY=($(compgen -W "${status_opts}" -- "${cur}"))
             ;;
         goal)
-            # No completion for goal text, but show hint
             COMPREPLY=($(compgen -W "${goal_opts}" -- "${cur}"))
             ;;
         sessions|session)
@@ -58,31 +67,37 @@ _cai_completions()
             ;;
         config)
             if [[ $cword -eq 2 ]]; then
-                COMPREPLY=($(compgen -W "${config_opts}" -- "${cur}"))
+                COMPREPLY=($(compgen -W "${config_sub}" -- "${cur}"))
             elif [[ $cword -eq 3 && "${words[2]}" == "set" ]]; then
                 COMPREPLY=($(compgen -W "${config_keys}" -- "${cur}"))
             fi
             ;;
-        approve|deny)
-            # Complete with spawn request IDs if available
-            if command -v cai &>/dev/null && [[ -S ~/.pi/extensions/pi-coreai/daemon.sock ]]; then
-                local requests=$(cai spawn-requests 2>/dev/null | grep -oP 'sr-[a-z0-9-]+' | head -5)
-                COMPREPLY=($(compgen -W "${requests}" -- "${cur}"))
-            fi
-            ;;
         task)
             if [[ $cword -eq 2 ]]; then
-                COMPREPLY=($(compgen -W "${task_opts}" -- "${cur}"))
+                COMPREPLY=($(compgen -W "${task_sub}" -- "${cur}"))
             fi
             ;;
+        approve|deny)
+            # Try to complete with spawn request IDs if daemon is running
+            if command -v cai &>/dev/null && [[ -S ~/.pi/extensions/pi-coreai/daemon.sock ]]; then
+                local requests
+                requests=$(cai spawn-requests 2>/dev/null | grep -oP 'sr-[a-z0-9-]+' | head -5)
+                if [[ -n "$requests" ]]; then
+                    COMPREPLY=($(compgen -W "${requests}" -- "${cur}"))
+                fi
+            fi
+            ;;
+        connect|model|models|projects|project|activities|activity|agents|agent|a|spawn-requests|requests|pending|start|stop|restart|init|completion|help)
+            # These commands have no further completions
+            COMPREPLY=()
+            ;;
         *)
-            # For commands that don't need flag completion
             COMPREPLY=()
             ;;
     esac
 }
 
-# Register the completion function
+# Register the completion function for bash
 if [[ -n "$BASH_VERSION" ]]; then
     complete -F _cai_completions cai
 fi

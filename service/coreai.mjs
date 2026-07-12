@@ -48,6 +48,7 @@ let piClient = null;
 let pendingJobs = []; // Async background job queue
 let processingJobs = false; // Guard against concurrent job queue processing
 const RECONNECT_INTERVAL_MS = 30000; // Check connection every 30s
+const MAX_RECURSIVE_DEPTH = 8; // Max directory depth for file scanning
 
 // Detect pi binary path once (used by openSessionInPi)
 function getPiPath() {
@@ -73,34 +74,40 @@ function getPiPath() {
  * Called on daemon start and for reconnection attempts.
  */
 async function initPiClient() {
-  if (!piClient) {
-    const config = store?.getConfig() || {};
-    piClient = new PiClient({
-      model: config.piModel || 'openrouter/free',
-      maxRetriesPerMinute: config.maxRetriesPerMinute || 20,
-      healthCheckIntervalMs: 60000,
-      onStatusChange: (status, error) => {
-        log(`Pi connection status changed: ${status}${error ? ` — ${error}` : ''}`);
-      },
-    });
-  }
-
-  const config = store?.getConfig() || {};
-  const model = config.piModel || 'openrouter/free';
-  const ok = await piClient.connect(model);
-
-  if (ok) {
-    log(`PiClient connected using model: ${piClient.model}`);
-    piClient.startHealthChecks();
-    // Update config with connected model
-    if (store) {
-      store.setConfig('lastTestedModel', piClient.model);
+  try {
+    if (!piClient) {
+      const config = store?.getConfig() || {};
+      piClient = new PiClient({
+        model: config.piModel || 'openrouter/free',
+        maxRetriesPerMinute: config.maxRetriesPerMinute || 20,
+        healthCheckIntervalMs: 60000,
+        onStatusChange: (status, error) => {
+          log(`Pi connection status changed: ${status}${error ? ` — ${error}` : ''}`);
+        },
+      });
     }
-  } else {
-    log(`PiClient failed to connect — pi calls will be unavailable`);
-  }
 
-  return ok;
+    const config = store?.getConfig() || {};
+    const model = config.piModel || 'openrouter/free';
+    const ok = await piClient.connect(model);
+
+    if (ok) {
+      log(`PiClient connected using model: ${piClient.model}`);
+      if (store) {
+        store.setConfig('lastTestedModel', piClient.model);
+      }
+      // Immediately run automation cycle to continue all project tasks
+      runAutomationCycle().catch(err => log(`Auto-cycle after init failed: ${err.message}`));
+    } else {
+      log(`PiClient failed to connect — pi calls will be unavailable`);
+    }
+
+    return ok;
+  } catch (err) {
+    log(`PiClient init error: ${err.message}`);
+    piClient = null; // Reset so it gets re-created on next attempt
+    return false;
+  }
 }
 
 /**
@@ -108,7 +115,7 @@ async function initPiClient() {
  * Handles connection, retry, and fallback transparently.
  * Returns the response text, or null if unavailable.
  */
-async function piSendPrompt(prompt, timeoutMs = 30000) {
+async function piSendPrompt(prompt, timeoutMs = 30000, modelOverride = null) {
   if (!piClient) {
     await initPiClient();
   }
@@ -122,14 +129,19 @@ async function piSendPrompt(prompt, timeoutMs = 30000) {
     }
   }
 
-  const result = await piClient.sendPrompt(prompt, { timeoutMs });
+  const result = await piClient.sendPrompt(prompt, { timeoutMs, model: modelOverride });
 
-  // Update config with working model on success
-  if (result && store) {
-    const config = store.getConfig();
-    if (piClient.model !== config.lastTestedModel) {
-      store.setConfig('lastTestedModel', piClient.model);
+  if (result) {
+    // Update config with working model on success
+    if (store) {
+      const config = store.getConfig();
+      if (piClient.model !== config.lastTestedModel) {
+        store.setConfig('lastTestedModel', piClient.model);
+      }
     }
+  } else {
+    log(`Pi session failed during task prompt — triggering background reconnection attempt`);
+    piClient.attemptReconnection().catch(err => log(`Background reconnection attempt failed: ${err.message}`));
   }
 
   return result;
@@ -160,8 +172,7 @@ async function retryLoopTick() {
   }
 
   if (piClient.isConnected) {
-    // Already connected — quick health check
-    await piClient.checkHealth();
+    // Already connected — no periodic health checks needed
     return;
   }
 
@@ -169,56 +180,104 @@ async function retryLoopTick() {
   await piClient.attemptReconnection();
 }
 
+// ─── Clear All Projects (and their activities/tasks) ───────────────────
+
+function clearAllProjects() {
+  const result = store.clearAll();
+  log(`All state cleared: ${result.clearedProjects} projects, ${result.clearedActivities} activities, ${result.clearedTasks} tasks`);
+  log(`  Workspace paths affected: ${result.workspacePaths.join(', ')}`);
+
+  store.appendEvent({
+    timestamp: now(), actorAgentId: 'agent|kernel', projectId: null,
+    activityId: null, taskId: null,
+    type: 'state-cleared',
+    message: `All state cleared: ${result.clearedProjects} projects, ${result.clearedActivities} activities, ${result.clearedTasks} tasks`,
+  });
+
+  return result;
+}
+
+// ─── Force-Connect Guard ────────────────────────────────────────────────
+
+let _connecting = false; // Prevents concurrent force-connect calls
+
 /**
  * Force a fresh Pi connection — used by the `cai connect` command.
  * Destroys the existing piClient, creates a new one, connects, and sends a test prompt.
  * Returns detailed result for the user.
  */
 async function forcePiConnect() {
-  const config = store?.getConfig() || {};
-  const model = config.piModel || 'openrouter/free';
-
-  log('Force-connecting to Pi...');
-
-  // Dispose existing client if any
-  if (piClient) {
-    try { piClient.stopHealthChecks(); } catch {}
-    try { await piClient.disconnect(); } catch {}
+  // Guard: if a connect is already in progress, return early
+  if (_connecting) {
+    return { success: false, message: 'Connection already in progress — please wait.' };
   }
+  _connecting = true;
 
-  // Create fresh client
-  piClient = new PiClient({
-    model,
-    maxRetriesPerMinute: config.maxRetriesPerMinute || 20,
-    healthCheckIntervalMs: 60000,
-    onStatusChange: (status, error) => {
-      log(`Pi connection status changed: ${status}${error ? ` — ${error}` : ''}`);
-    },
-  });
+  const CONNECT_TIMEOUT_MS = 90000; // 90 seconds max
 
-  // Attempt to connect (this sends a test 'hi' prompt internally)
-  const ok = await piClient.connect(model);
+  try {
+    const config = store?.getConfig() || {};
+    const model = config.piModel || 'openrouter/free';
 
-  if (ok) {
-    piClient.startHealthChecks();
-    if (store) {
-      store.setConfig('lastTestedModel', piClient.model);
+    log('Force-connecting to Pi...');
+
+    // Dispose existing client if any
+    if (piClient) {
+      try { piClient.stopHealthChecks(); } catch {}
+      try { await piClient.disconnect(); } catch {}
     }
-    log(`Force-connect succeeded: connected with model ${piClient.model}`);
-    return {
-      success: true,
-      model: piClient.model,
-      message: `Connected to Pi using model: ${piClient.model}`,
-    };
-  } else {
-    const errorMsg = piClient.lastError?.message || 'No working model found';
-    log(`Force-connect failed: ${errorMsg}`);
-    return {
-      success: false,
-      model: piClient.model,
-      error: errorMsg,
-      message: `Failed to connect to Pi: ${errorMsg}`,
-    };
+
+    // Create fresh client
+    piClient = new PiClient({
+      model,
+      maxRetriesPerMinute: config.maxRetriesPerMinute || 20,
+      healthCheckIntervalMs: 60000,
+      onStatusChange: (status, error) => {
+        log(`Pi connection status changed: ${status}${error ? ` — ${error}` : ''}`);
+      },
+    });
+
+    // Attempt to connect with a hard timeout to prevent _connecting from getting stuck
+    const connectPromise = piClient.connect(model);
+    let timeoutId;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error('Connection timed out after 90s')), CONNECT_TIMEOUT_MS);
+    });
+
+    let ok;
+    try {
+      ok = await Promise.race([connectPromise, timeoutPromise]);
+      clearTimeout(timeoutId);
+    } catch (err) {
+      clearTimeout(timeoutId);
+      log(`Force-connect failed: ${err.message}`);
+      ok = false;
+    }
+
+    if (ok) {
+      if (store) {
+        store.setConfig('lastTestedModel', piClient.model);
+      }
+      log(`Force-connect succeeded: connected with model ${piClient.model}`);
+      // Immediately run automation cycle to continue all project tasks
+      runAutomationCycle().catch(err => log(`Auto-cycle after force-connect failed: ${err.message}`));
+      return {
+        success: true,
+        model: piClient.model,
+        message: `Connected to Pi using model: ${piClient.model}`,
+      };
+    } else {
+      const errorMsg = piClient.lastError?.message || 'No working model found';
+      log(`Force-connect failed: ${errorMsg}`);
+      return {
+        success: false,
+        model: piClient.model,
+        error: errorMsg,
+        message: `Failed to connect to Pi: ${errorMsg}`,
+      };
+    }
+  } finally {
+    _connecting = false;
   }
 }
 
@@ -253,6 +312,23 @@ function formatUptime(seconds) {
   return `${s}s`;
 }
 
+// ─── Safe Socket Write Helper ─────────────────────────────────────────
+
+/** Write a JSON response to a socket, silently ignoring errors if the socket was destroyed. */
+function safeSocketWrite(socket, obj) {
+  try {
+    if (socket && !socket.destroyed && socket.writable) {
+      socket.write(JSON.stringify(obj) + '\n');
+    }
+  } catch {}
+}
+
+// ─── Unhandled Rejection Guard ───────────────────────────────────────────────
+
+process.on('unhandledRejection', (reason) => {
+  log(`Unhandled rejection: ${reason?.message || reason}`);
+});
+
 // ─── IPC Server (Unix domain socket, JSON-RPC 2.0) ─────────────────────────
 
 function startIpcServer() {
@@ -270,11 +346,15 @@ function startIpcServer() {
         if (!line.trim()) continue;
         try {
           const req = JSON.parse(line);
+          // Handle async request – catch errors to prevent unhandled rejections
           handleIpcRequest(req, (response) => {
-            socket.write(JSON.stringify(response) + '\n');
+            safeSocketWrite(socket, response);
+          }).catch(err => {
+            log(`IPC handler error: ${err.message}`);
+            safeSocketWrite(socket, { jsonrpc: '2.0', id: req?.id || null, error: { code: -32603, message: err.message } });
           });
         } catch (err) {
-          socket.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
+          safeSocketWrite(socket, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         }
       }
     });
@@ -303,9 +383,11 @@ async function handleIpcRequest(req, send) {
 
       // ── Projects (goals) ──
       case 'goal.create':
-        return respond(createProject(params?.description, params?.dirname));
+        return respond(await createProject(params?.description, params?.dirname));
       case 'projects.list':
         return respond(getProjectsList());
+      case 'projects.clear':
+        return respond(clearAllProjects());
 
       // ── Activities ──
       case 'activities.list':
@@ -349,11 +431,15 @@ async function handleIpcRequest(req, send) {
       case 'spawn_requests.list':
         return respond(getSpawnRequestsList());
 
-      // ── University ──
+      // ── University / Skills ──
       case 'university.status':
         return respond(getUniversityStatus());
       case 'university.run':
         return respond(runUniversity());
+      case 'skills.list':
+        return respond(getSkillsList());
+      case 'skills.dedupe':
+        return respond(runSkillsDedupe(params));
 
       // ── Compact ──
       case 'compact.run':
@@ -364,6 +450,11 @@ async function handleIpcRequest(req, send) {
       // ── Pi Connection ──
       case 'pi.connect':
         return respond(await forcePiConnect());
+      case 'pi.models':
+        if (!piClient) {
+          await initPiClient();
+        }
+        return respond(piClient ? await piClient.getAvailableModels() : []);
 
       // ── Config ──
       case 'config.get':
@@ -393,6 +484,15 @@ async function handleIpcRequest(req, send) {
 
 // ─── IPC Method Implementations ─────────────────────────────────────────────
 
+function isToday(timestamp) {
+  if (!timestamp) return false;
+  const date = new Date(timestamp);
+  const today = new Date();
+  return date.getDate() === today.getDate() &&
+         date.getMonth() === today.getMonth() &&
+         date.getFullYear() === today.getFullYear();
+}
+
 function getStatus() {
   const kernel = store.getKernelAgent();
   const agents = store.getAllAgents();
@@ -420,6 +520,18 @@ function getStatus() {
   const workerAgents = agents.filter(a => a.role === 'worker');
   const kernelAgent = agents.find(a => a.role === 'kernel');
 
+  const activeProjects = projects.filter(p => p.status === 'active');
+  const activeProjectIds = new Set(activeProjects.map(p => p.id));
+  
+  // Filter tasks to only those belonging to active projects
+  const activeTasks = tasks.filter(t => activeProjectIds.has(t.projectId));
+
+  // Count projects, activities, and tasks completed today
+  const projectsDoneToday = projects.filter(p => p.status === 'complete' && isToday(p.completedAt)).length;
+  const activitiesDoneToday = Array.from(store.activities.values()).filter(a => a.status === 'complete' && isToday(a.updatedAt)).length;
+  const tasksDoneToday = tasks.filter(t => t.status === 'done' && isToday(t.completedAt)).length;
+  const summaryDoneToday = `Done today: ${projectsDoneToday} project(s), ${activitiesDoneToday} activity(ies), ${tasksDoneToday} task(s)`;
+
   return {
     daemon: {
       running: daemonRunning,
@@ -431,7 +543,7 @@ function getStatus() {
       id: kernelAgent.id,
       name: kernelAgent.name,
       status: kernelAgent.status,
-      projectCount: kernelAgent.managingProjectIds.length,
+      projectCount: store.getProjectsByManager(kernelAgent.id).filter(p => p.status === 'active').length,
       maxProjects: kernelAgent.capacity,
     } : null,
     orgChart: buildOrgChart(),
@@ -444,22 +556,59 @@ function getStatus() {
     },
     projects: {
       total: projects.length,
-      active: projects.filter(p => p.status === 'active').length,
+      active: activeProjects.length,
+      activeList: activeProjects.map(p => {
+        const manager = store.getAgent(p.managerAgentId);
+        const pTasks = store.getTasksByProject(p.id);
+        const pTasksDone = pTasks.filter(t => t.status === 'done').length;
+        const pActivities = store.getActivitiesByProject(p.id);
+        return {
+          id: p.id,
+          description: p.description,
+          managerName: manager?.name || p.managerAgentId,
+          workspacePath: p.workspacePath,
+          tasksDone: pTasksDone,
+          tasksTotal: pTasks.length,
+          activities: pActivities.map(a => {
+            const aTasks = store.getTasksByActivity(a.id);
+            return {
+              id: a.id,
+              title: a.title,
+              status: a.status,
+              tasksDone: aTasks.filter(t => t.status === 'done').length,
+              tasksTotal: aTasks.length,
+              tasks: aTasks.map(t => ({
+                id: t.id,
+                title: t.title,
+                status: t.status,
+                assignedAgentId: t.assignedAgentId,
+                model: t.model,
+              })),
+            };
+          }),
+        };
+      }),
     },
     tasks: {
-      total: tasks.length,
-      pending: tasks.filter(t => t.status === 'pending').length,
-      inProgress: tasks.filter(t => t.status === 'in-progress' || t.status === 'assigned').length,
-      review: tasks.filter(t => t.status === 'submitted-for-review').length,
-      test: tasks.filter(t => t.status === 'review-passed' || t.status === 'reopened-for-test-fix').length,
-      done: tasks.filter(t => t.status === 'done').length,
+      total: activeTasks.length,
+      pending: activeTasks.filter(t => t.status === 'pending').length,
+      inProgress: activeTasks.filter(t => t.status === 'in-progress' || t.status === 'assigned').length,
+      review: activeTasks.filter(t => t.status === 'submitted-for-review').length,
+      test: activeTasks.filter(t => t.status === 'review-passed' || t.status === 'reopened-for-test-fix').length,
+      done: activeTasks.filter(t => t.status === 'done').length,
       failed: 0,
     },
     pi: getPiConnectionStatus(),
     university: {
       skills: skills.length,
+      ...store.getSkillsSummary(),
       researchEntries: skills.filter(s => s.source === 'research').length,
     },
+    stuckTasks: {
+      count: activeTasks.filter(t => (t.status === 'in-progress' || t.status === 'assigned') && (now() - t.updatedAt > STUCK_TASK_TIMEOUT_MS)).length,
+      timeoutMs: STUCK_TASK_TIMEOUT_MS,
+    },
+    automationPaused: getPiConnectionStatus().status !== 'connected' && (activeTasks.some(t => t.status !== 'done' && t.status !== 'pending') || Array.from(store.activities.values()).some(a => a.status !== 'pending' && a.status !== 'complete')),
     pendingApprovals: spawnRequests.filter(sr => sr.status === 'pending').length,
     pendingJobs: pendingJobs.length,
     activityFeed: events.slice(0, 10).map(e => ({
@@ -468,6 +617,7 @@ function getStatus() {
       type: e.type,
       message: e.message,
     })),
+    summaryDoneToday,
   };
 }
 
@@ -488,7 +638,7 @@ function buildOrgChart() {
       name: pm.name,
       role: pm.role,
       status: pm.status,
-      projectCount: pm.managingProjectIds.length,
+      projectCount: store.getProjectsByManager(pm.id).filter(p => p.status === 'active').length,
       maxProjects: pm.capacity,
       taskCount: pm.currentTaskIds.length,
       workers: pmWorkers.map(w => ({
@@ -510,7 +660,7 @@ function buildOrgChart() {
       name: kernel.name,
       role: kernel.role,
       status: kernel.status,
-      projectCount: kernel.managingProjectIds.length,
+      projectCount: store.getProjectsByManager(kernel.id).filter(p => p.status === 'active').length,
       maxProjects: kernel.capacity,
     },
     pmChildren,
@@ -566,11 +716,11 @@ async function processJobQueue() {
 
       try {
         switch (job.type) {
-          case 'refine-project':
-            await processRefineProject(job);
-            break;
           case 'write-agent-md':
             await processWriteAgentMd(job);
+            break;
+          case 'complete-project-setup':
+            await processCompleteProjectSetup(job);
             break;
           default:
             log(`Unknown job type: ${job.type}`);
@@ -581,10 +731,6 @@ async function processJobQueue() {
         if (job.attempts >= 3) {
           log(`Job ${job.id} failed after ${job.attempts} attempts — dropping`);
           pendingJobs.shift();
-          // Fallback: create workspace folder even if AI refinement failed
-          if (job.type === 'refine-project') {
-            createDefaultWorkspace(job.data.projectId, job.data.description).catch(() => {});
-          }
         } else {
           // Leave in queue for retry
           log(`Job ${job.id} will be retried (attempt ${job.attempts}/3)`);
@@ -598,142 +744,295 @@ async function processJobQueue() {
 }
 
 /**
- * Background job: use pi to refine a project's name and requirements.
- * Created by createProject() after the project structure is set up.
+ * Background job: complete the full project setup including AI refinement,
+ * plan generation, architecture generation, and activity/task creation.
+ * This runs asynchronously so `cai goal` returns immediately.
  */
-async function processRefineProject(job) {
-  const { projectId, description } = job.data;
+async function processCompleteProjectSetup(job) {
+  const { projectId, description, dirname, managerId } = job.data;
   const project = store.getProject(projectId);
   if (!project) {
-    log(`Refine-project job: project ${projectId} not found`);
+    log(`Complete-project-setup job: project ${projectId} not found`);
     return;
   }
 
-  // Check pi connection
+  // Guard: if activities already exist, this was already processed
+  const existingActivities = store.getActivitiesByProject(projectId);
+  if (existingActivities.length > 0) {
+    log(`Complete-project-setup: project ${projectId} already has ${existingActivities.length} activities — skipping`);
+    return;
+  }
+
+  // Check pi connection — if not available, retry later
   if (!piClient || !piClient.isConnected) {
-    log(`Refine-project: pi not connected, queuing reconnection`);
+    log(`Complete-project-setup: pi not connected, queuing reconnection`);
     await initPiClient();
     if (!piClient || !piClient.isConnected) {
-      log(`Refine-project: pi still not connected, will retry later`);
+      log(`Complete-project-setup: pi still not connected, will retry later`);
       throw new Error('Pi not connected — will retry');
     }
   }
 
-  const aiPrompt = `Analyze this project goal and suggest a 2-word project name.
+  // Ensure workspace directory exists
+  let projectPath = project.workspacePath;
+  const wsDir = store.getConfig().workspaceDir || '~/workstation';
+  if (!projectPath) {
+    projectPath = path.resolve(wsDir.replace(/^~/, HOME), dirname);
+    try {
+      fs.mkdirSync(projectPath, { recursive: true });
+    } catch (err) {
+      log(`Complete-project-setup: failed to create workspace ${projectPath}: ${err.message}`);
+    }
+  }
+
+  // 1. AI-refine the project name (if dirname not user-specified)
+  let projectName = dirname;
+  let refinedDescription = description;
+
+  if (!projectName) {
+    const refinePrompt = `Analyze this project goal and suggest a project name.
 
 RULES for the project_name:
-- Exactly 2 words, lowercase, separated by underscore
+- EXACTLY 2 words, lowercase, separated by underscore — NO MORE, NO LESS
 - NO action verbs like "create", "do", "build", "make", "generate", "new"
 - Must be a meaningful noun-based name describing WHAT the project IS, not what it does
+- NEVER append "requirements", "app", "project", "page", "site" or similar generic suffixes
 - Examples of GOOD names: "todo_api", "blog_site", "calculator_app", "login_page", "weather_dashboard"
-- Examples of BAD names: "create_todo", "build_blog", "make_calc", "new_app", "do_login"
+- Examples of BAD names: "create_todo", "build_blog", "calc_requirements", "my_new_login_app", "do_login"
 
 Extract:
-1. project_name: A meaningful 2-word noun-based name (lowercase with underscore, no action verbs)
+1. project_name: Exactly 2 words, noun-based (lowercase with underscore, no action verbs, no generic suffixes)
 2. requirements: The full app requirements description
 
 Goal: ${description}
 
 Respond in exactly this format:
-PROJECT_NAME: <2_word_name>
+PROJECT_NAME: <exactly_2_words>
 REQUIREMENTS: <full requirements>`;
 
-  log(`Refining project ${projectId} with pi...`);
-  const aiResponse = await piSendPrompt(aiPrompt, 45000);
-
-  if (aiResponse) {
-    const nameMatch = aiResponse.match(/PROJECT_NAME:\s*(\S+(?:\s+\S+)?)/i);
-    const reqMatch = aiResponse.match(/REQUIREMENTS:\s*([\s\S]+)/i);
-    
-    let aiProjectName = '';
-    let aiRequirements = description;
-
-    if (nameMatch && nameMatch[1]) {
-      aiProjectName = nameMatch[1].toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-    }
-    if (reqMatch && reqMatch[1]) {
-      aiRequirements = reqMatch[1].trim();
-    }
-
-    if (aiProjectName) {
-      log(`  AI extracted project name: ${aiProjectName}`);
-      // Update project workspace path
-      const wsDir = store.getConfig().workspaceDir || '~/workstation';
-      const newPath = path.resolve(wsDir.replace(/^~/, HOME), aiProjectName);
-      store.updateProject(projectId, {
-        description: aiRequirements,
-        dirname: aiProjectName,
-        workspacePath: newPath,
-      });
-
-      // Update plan and architecture files
-      const planContent = `# Plan: Initial Implementation\n\n## Objective\n${aiRequirements}\n\n## Workspace\n${newPath}\n\n_Generated by Pi CoreAI_\n`;
-      const archContent = `# Architecture: Initial Implementation\n\n## Requirements\n${aiRequirements}\n\n## Working Directory\n${newPath}\n\n_Generated by Pi CoreAI_\n`;
-
-      try {
-        fs.mkdirSync(newPath, { recursive: true });
-        fs.writeFileSync(path.join(newPath, 'plan.md'), planContent, 'utf-8');
-        fs.writeFileSync(path.join(newPath, 'architecture.md'), archContent, 'utf-8');
-      } catch (err) {
-        log(`  Failed to write workspace files: ${err.message}`);
+    log(`[BG] Refining project name for: ${description}...`);
+    const response = await piSendPrompt(refinePrompt, 45000);
+    if (response) {
+      const nameMatch = response.match(/PROJECT_NAME:\s*(\S+(?:\s+\S+)?)/i);
+      const reqMatch = response.match(/REQUIREMENTS:\s*([\s\S]+)/i);
+      if (nameMatch && nameMatch[1]) {
+        projectName = nameMatch[1].toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+        // Enforce max 2 underscore-separated words
+        const parts = projectName.split('_');
+        if (parts.length > 2) {
+          projectName = parts.slice(0, 2).join('_');
+          log(`[BG] Truncated project name to 2 words: ${projectName}`);
+        }
+        log(`[BG] Pi refined project name: ${projectName}`);
       }
-
-      // Also update store's plan and architecture docs
-      const activities = store.getActivitiesByProject(projectId);
-      for (const act of activities) {
-        store.writePlanMd(act.id, planContent);
-        store.writeArchitectureMd(act.id, archContent);
+      if (reqMatch && reqMatch[1]) {
+        refinedDescription = reqMatch[1].trim();
       }
-
-      log(`  Project refined: "${description}" → name="${aiProjectName}", ws="${newPath}"`);
-    } else {
-      log(`  AI response received but no PROJECT_NAME found: ${aiResponse.slice(0, 100)}`);
-      // Fallback: create workspace with default name
-      await createDefaultWorkspace(projectId, description);
     }
-  } else {
-    log(`  AI analysis failed for ${projectId} — keeping original description`);
-    // Fallback: create workspace with default name
-    await createDefaultWorkspace(projectId, description);
   }
+
+  if (!projectName) {
+    projectName = dirname || description.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    log(`[BG] Using fallback project name: ${projectName}`);
+  }
+
+  // Update workspace path with refined name (may differ from initial)
+  const newPath = path.resolve(wsDir.replace(/^~/, HOME), projectName);
+  if (newPath !== projectPath) {
+    // Rename the existing directory instead of creating a new one (prevents orphaned dirs)
+    try {
+      if (fs.existsSync(projectPath)) {
+        fs.renameSync(projectPath, newPath);
+        log(`[BG] Renamed workspace: ${projectPath} → ${newPath}`);
+      } else {
+        fs.mkdirSync(newPath, { recursive: true });
+        log(`[BG] Created workspace (old dir didn't exist): ${newPath}`);
+      }
+    } catch (err) {
+      log(`[BG] Failed to rename workspace to ${newPath}: ${err.message}. Creating fresh...`);
+      try { fs.mkdirSync(newPath, { recursive: true }); } catch {}
+    }
+    projectPath = newPath;
+  }
+
+  // 2. Generate plan.md
+  let planContent = '';
+  const planPrompt = `Create a project implementation plan for the following project.
+Project Goal: ${refinedDescription}
+
+The plan must define clear development tasks.
+Respond in markdown format. Do not include conversational filler, only the markdown plan.
+Make sure the plan has clear sections like # Objective, ## Implementation Plan, etc.`;
+
+  log(`[BG] Generating plan.md...`);
+  const planResponse = await piSendPrompt(planPrompt, 30000);
+  if (planResponse) {
+    planContent = planResponse.trim();
+  } else {
+    planContent = `# Plan: ${projectName}\n\n## Objective\n${refinedDescription}\n\n_Generated by Pi CoreAI_\n`;
+  }
+
+  // Save plan.md to workspace
+  try {
+    fs.mkdirSync(projectPath, { recursive: true });
+    fs.writeFileSync(path.join(projectPath, 'plan.md'), planContent, 'utf-8');
+    log(`[BG] Saved plan.md to: ${path.join(projectPath, 'plan.md')}`);
+  } catch (err) {
+    log(`[BG] Failed to write plan.md: ${err.message}`);
+  }
+
+  // 3. Generate architecture.md
+  const aseelSpec = await fetchAseelReference();
+  let archContent = '';
+  if (aseelSpec) {
+    const archPrompt = `Create an architecture.md document for the following project.
+Project Goal: ${refinedDescription}
+
+You MUST follow the Aseel visual language specification below to structure this document:
+=== ASEEL SPECIFICATION ===
+${aseelSpec}
+===========================
+
+Respond in markdown format. Do not include conversational filler, only the markdown.`;
+
+    log(`[BG] Generating architecture.md...`);
+    const archResponse = await piSendPrompt(archPrompt, 40000);
+    if (archResponse) {
+      archContent = archResponse.trim();
+    }
+  }
+
+  if (!archContent) {
+    const basicArchPrompt = `Create an architecture.md document for the following project.\nProject Goal: ${refinedDescription}\n\nRespond in markdown format. Do not include conversational filler, only the markdown.`;
+    log(`[BG] Generating architecture.md (basic fallback)...`);
+    const archResponse = await piSendPrompt(basicArchPrompt, 30000);
+    if (archResponse) {
+      archContent = archResponse.trim();
+    }
+  }
+
+  if (!archContent) {
+    archContent = `# Architecture: ${projectName}\n\n## Working Directory\n${projectPath}\n\n_Generated by Pi CoreAI_\n`;
+  }
+
+  // Save architecture.md
+  try {
+    fs.writeFileSync(path.join(projectPath, 'architecture.md'), archContent, 'utf-8');
+    log(`[BG] Saved architecture.md to: ${path.join(projectPath, 'architecture.md')}`);
+  } catch (err) {
+    log(`[BG] Failed to write architecture.md: ${err.message}`);
+  }
+
+  // 4. Parse plan/architecture into activities and tasks
+  let parsedStructure = null;
+  const parsePrompt = `You are the Kernel Agent in a multi-agent system.
+Your job is to read the project plan (plan.md) and architecture (architecture.md) and break down the project into one or more Activities.
+An Activity is a group of related tasks.
+For each Activity, you must define the list of Tasks.
+For each Task, you must provide a title and a clear, detailed description of what needs to be implemented.
+
+Here is the plan.md:
+"""
+${planContent}
+"""
+
+Here is the architecture.md:
+"""
+${archContent}
+"""
+
+You MUST respond with a JSON object in this format:
+{
+  "activities": [
+    {
+      "title": "Activity Title (e.g. Implement UI Layout)",
+      "tasks": [
+        {
+          "title": "Task Title (e.g. Create index.html with layout)",
+          "description": "Task description explaining what needs to be coded."
+        }
+      ]
+    }
+  ]
 }
 
-/**
- * Creates a default workspace folder when AI refinement fails.
- * Uses the description-based dirname as a fallback.
- */
-async function createDefaultWorkspace(projectId, description) {
-  const project = store.getProject(projectId);
-  if (!project) return;
+Only return valid JSON. Do not include any explanation or markdown wrappers outside the JSON block.`;
 
-  // Use existing workspace path or generate a default one
-  if (project.workspacePath && fs.existsSync(project.workspacePath)) return;
-
-  const wsDir = store.getConfig().workspaceDir || '~/workstation';
-  const defaultDirname = project.dirname || description.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-  const wsPath = path.resolve(wsDir.replace(/^~/, HOME), defaultDirname);
-
-  try {
-    fs.mkdirSync(wsPath, { recursive: true });
-
-    const planContent = `# Plan: Initial Implementation\n\n## Objective\n${description}\n\n## Workspace\n${wsPath}\n\n_Generated by Pi CoreAI_\n`;
-    const archContent = `# Architecture: Initial Implementation\n\n## Requirements\n${description}\n\n## Working Directory\n${wsPath}\n\n_Generated by Pi CoreAI_\n`;
-
-    fs.writeFileSync(path.join(wsPath, 'plan.md'), planContent, 'utf-8');
-    fs.writeFileSync(path.join(wsPath, 'architecture.md'), archContent, 'utf-8');
-
-    // Also update store's plan and architecture docs
-    const activities = store.getActivitiesByProject(projectId);
-    for (const act of activities) {
-      store.writePlanMd(act.id, planContent);
-      store.writeArchitectureMd(act.id, archContent);
+  log(`[BG] Parsing plan/architecture into activities and tasks...`);
+  const parseResponse = await piSendPrompt(parsePrompt, 30000);
+  if (parseResponse) {
+    try {
+      let cleanJson = parseResponse.trim();
+      if (cleanJson.startsWith('```json')) cleanJson = cleanJson.substring(7);
+      if (cleanJson.endsWith('```')) cleanJson = cleanJson.substring(0, cleanJson.length - 3);
+      cleanJson = cleanJson.trim();
+      parsedStructure = JSON.parse(cleanJson);
+    } catch (err) {
+      log(`[BG] Failed to parse Kernel JSON response: ${err.message}`);
     }
-
-    store.updateProject(projectId, { workspacePath: wsPath, dirname: defaultDirname });
-    log(`  Default workspace created: ${wsPath}`);
-  } catch (err) {
-    log(`  Failed to create default workspace: ${err.message}`);
   }
+
+  // Update project with final refined info
+  store.updateProject(projectId, {
+    description: refinedDescription,
+    dirname: projectName,
+    workspacePath: projectPath,
+  });
+
+  // Create activities and tasks from parsed structure
+  let activitiesCreated = [];
+  let tasksCreated = [];
+
+  if (parsedStructure && parsedStructure.activities && parsedStructure.activities.length > 0) {
+    for (const act of parsedStructure.activities) {
+      const activity = store.createActivity(projectId, act.title);
+      store.writePlanMd(activity.id, planContent);
+      store.writeArchitectureMd(activity.id, archContent);
+      store.updateActivity(activity.id, { status: 'in-progress' });
+
+      const activityTasks = [];
+      for (const t of act.tasks) {
+        const task = store.createTask(activity.id, projectId, t.title, t.description);
+        activityTasks.push(task);
+        tasksCreated.push(task);
+      }
+      activitiesCreated.push({ ...activity, tasks: activityTasks });
+    }
+  } else {
+    // Fallback: create a single default activity with implementation/review/test tasks
+    const activity = store.createActivity(projectId, `Implement ${projectName}`);
+    store.writePlanMd(activity.id, planContent);
+    store.writeArchitectureMd(activity.id, archContent);
+    store.updateActivity(activity.id, { status: 'in-progress' });
+
+    const taskTemplates = [
+      { title: `Implement: ${projectName}`, description: refinedDescription },
+      { title: `Review: ${projectName}`, description: `Code review for ${projectName}` },
+      { title: `Test: ${projectName}`, description: `Functional testing for ${projectName}` },
+    ];
+    for (const t of taskTemplates) {
+      const task = store.createTask(activity.id, projectId, t.title, t.description);
+      tasksCreated.push(task);
+    }
+    activitiesCreated.push({
+      ...activity,
+      tasks: store.getTasksByActivity(activity.id),
+    });
+  }
+
+  // Log project setup completion event
+  store.appendEvent({
+    timestamp: now(), actorAgentId: managerId, projectId,
+    activityId: null, taskId: null,
+    type: 'project-setup-complete',
+    message: `Project setup complete: "${projectName}" with ${activitiesCreated.length} activities and ${tasksCreated.length} tasks`,
+  });
+
+  // Queue agent .md file creation for the manager
+  queueJob('write-agent-md', { agentId: managerId });
+
+  log(`Project setup complete: ${projectId} — "${projectName}" (${activitiesCreated.length} activities, ${tasksCreated.length} tasks)`);
+  log(`  Workspace: ${projectPath}`);
 }
 
 /**
@@ -797,42 +1096,75 @@ _Generated by Pi CoreAI — ${new Date().toISOString()}_
 
 // ─── Project / Goal ─────────────────────────────────────────────────────────
 
-function createProject(description, dirname) {
+async function fetchAseelReference() {
+  const config = store.getConfig();
+  const url = config.aseelReferenceUrl || 'https://raw.githubusercontent.com/salehawal/aseel/main/prompt.md';
+  log(`Fetching Aseel reference from ${url}...`);
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    // Cache it
+    try {
+      store.writeAseelReference(text);
+      const cachePath = path.join(store.getBaseDir(), 'state', 'aseel-fetch-cache.md');
+      fs.writeFileSync(cachePath, text, 'utf-8');
+    } catch (err) {
+      log(`Failed to cache Aseel reference: ${err.message}`);
+    }
+    return text;
+  } catch (err) {
+    log(`Aseel fetch failed: ${err.message}. Trying to read cache...`);
+    const cached = store.readAseelReference();
+    if (cached) return cached;
+    const cachePath = path.join(store.getBaseDir(), 'state', 'aseel-fetch-cache.md');
+    if (fs.existsSync(cachePath)) {
+      return fs.readFileSync(cachePath, 'utf-8');
+    }
+    return null;
+  }
+}
+
+/**
+ * Create a project asynchronously.
+ * Does minimal work synchronously (create project record, assign manager, create workspace dir)
+ * and queues a background job for the heavy AI work (name refinement, plan, architecture, tasks).
+ * Returns immediately so `cai goal` doesn't time out.
+ */
+async function createProject(description, dirname) {
   if (!description) return { error: 'Description is required' };
 
-  // Pi connection check: refuse to create project if Pi is not connected
-  // This ensures the project name and workspace are always AI-generated
-  if (!piClient) {
-    return { error: 'Pi CoreAI is still initializing — please wait a few seconds and run cai goal again' };
-  }
-  if (!piClient.isConnected) {
-    return { error: 'CoreAI is not connected to Pi — cannot create project. Use "cai status" to check connection status.' };
+  // Pi must be connected for project creation to be meaningful
+  if (!piClient || !piClient.isConnected) {
+    return { error: 'Pi CoreAI is not connected. Please run \`cai connect\` and try again.' };
   }
 
   const kernel = store.getKernelAgent();
   if (!kernel) return { error: 'No kernel agent' };
 
-  // Create project — AI refinement runs in background to generate the proper name
-  const aiRequirements = description;
-  const finalDirname = dirname || undefined;
+  // Generate a safe initial dirname from description (will be refined by AI in background)
+  const initialDirname = dirname || description.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 60) || 'project';
 
-  // Use maxActiveSessions from config for capacity check
-  const maxSessions = store.getConfig().maxActiveSessions || 6;
+  // Create workspace folder with initial dirname (placeholder path — actual dir created in bg job)
+  const wsDir = store.getWorkspaceDir();
+  const projectPath = path.resolve(wsDir.replace(/^~/, HOME), initialDirname);
+  log(`Project workspace will be created at: ${projectPath}`);
+
+  // Determine manager: kernel or PM (same logic as before)
+  const pmLimit = store.getConfig().pmProjectLimit || 3;
   const kernelActiveProjects = store.getProjectsByManager(kernel.id).filter(p => p.status === 'active');
   let managerId = kernel.id;
 
-  if (kernelActiveProjects.length >= Math.min(kernel.capacity, maxSessions)) {
-    // Need to assign a PM
+  if (kernelActiveProjects.length >= 3) {
     const pmAgents = store.getAgentsByRole('pm');
     let pm = pmAgents.find(p => {
       const activeProjects = store.getProjectsByManager(p.id).filter(pr => pr.status === 'active');
-      return activeProjects.length < p.capacity;
+      return activeProjects.length < pmLimit;
     });
 
     if (!pm) {
       const pmName = `agent|pm-${generateUuid().slice(0, 4)}`;
-      const pmCapacity = Math.min(maxSessions, 3);
-      pm = store.createAgent(pmName, 'pm', kernel.id, pmCapacity);
+      pm = store.createAgent(pmName, 'pm', kernel.id, pmLimit);
       store.appendEvent({
         timestamp: now(), actorAgentId: kernel.id, projectId: null,
         activityId: null, taskId: null,
@@ -843,40 +1175,38 @@ function createProject(description, dirname) {
     if (pm) managerId = pm.id;
   }
 
-  // Pass final dirname to store.createProject which creates workspace directory
-  const project = store.createProject(aiRequirements, managerId, finalDirname);
+  // Create project record in store
+  const project = store.createProject(description, managerId, initialDirname);
+  store.updateProject(project.id, { workspacePath: projectPath });
 
-  // Create the first Activity automatically
-  const activity = store.createActivity(project.id, 'Initial Implementation');
-
-  // Write plan.md with AI-extracted requirements
-  const planContent = `# Plan: ${activity.title}\n\n## Objective\n${aiRequirements}\n\n## Workspace\n${project.workspacePath}\n\n_Generated by Pi CoreAI_\n`;
-  store.writePlanMd(activity.id, planContent);
-
-  const archContent = `# Architecture: ${activity.title}\n\n## Requirements\n${aiRequirements}\n\n## Working Directory\n${project.workspacePath}\n\n_Generated by Pi CoreAI_\n`;
-  store.writeArchitectureMd(activity.id, archContent);
-
-  // Workspace folder is created later by processRefineProject
-  // (when AI generates the name in background)
-
-  // Log event
+  // Log initial creation event
   store.appendEvent({
     timestamp: now(), actorAgentId: kernel.id, projectId: project.id,
-    activityId: activity.id, taskId: null,
+    activityId: null, taskId: null,
     type: 'project-created',
-    message: `Project created: "${description}" (manager: ${store.getAgent(managerId)?.name || managerId})`,
+    message: `Project created: "${initialDirname}" (manager: ${store.getAgent(managerId)?.name || managerId}) — setting up in background`,
   });
 
-  // Queue background AI refinement of project name/requirements
-  queueJob('refine-project', { projectId: project.id, description });
+  // Queue the heavy work as a background job
+  queueJob('complete-project-setup', {
+    projectId: project.id,
+    description,
+    dirname: dirname || null, // null means AI will refine; if user provided one, keep it
+    managerId,
+  });
 
-  // Queue agent .md file creation for the new project's manager
-  queueJob('write-agent-md', { agentId: managerId });
+  log(`Project created (async): ${project.id} — "${description}" (manager: ${managerId})`);
+  log(`  Workspace: ${projectPath}`);
+  log(`  Background job queued: complete-project-setup`);
 
-  log(`Project created: ${project.id} — "${description}" (manager: ${managerId})`);
-  log(`  Workspace: ${project.workspacePath}`);
-  log(`  Background AI refinement queued`);
-  return { project, activity };
+  return {
+    project: {
+      ...project,
+      workspacePath: projectPath,
+    },
+    background: true,
+    message: 'Project is being set up in the background. Activities and tasks will appear once setup completes.',
+  };
 }
 
 function getProjectsList() {
@@ -1173,47 +1503,210 @@ function getSpawnRequestsList() {
 
 function getUniversityStatus() {
   const skills = Array.from(store.skills.values());
+  const summary = store.getSkillsSummary();
   return {
     totalSkills: skills.length,
+    ...summary,
     researchEntries: skills.filter(s => s.source === 'research').length,
     failureDerived: skills.filter(s => s.source === 'failure-derived').length,
-    skills,
   };
 }
 
+/**
+ * Smart University — learns from completed tasks and creates/updates skills.
+ * Instead of blindly creating new files with random UUIDs, it:
+ * 1. Extracts key tech/domain terms from the task/project context
+ * 2. Checks if a skill or skill subject already covers that topic
+ * 3. If yes: merges/updates existing skill with new knowledge
+ * 4. If no: creates a new skill or skill subject
+ */
 function runUniversity() {
-  log('University run triggered');
+  log('University run triggered (smart mode)');
   const tasks = store.getAllTasks();
   let skillsCreated = 0;
+  let skillsUpdated = 0;
+
+  // Collect project contexts for tech/domain extraction
+  const projectContexts = new Map();
+  for (const p of store.getAllProjects()) {
+    projectContexts.set(p.id, p.description + ' ' + (p.dirname || ''));
+  }
 
   for (const task of tasks) {
     if (task.status !== 'done') continue;
 
+    const project = store.getProject(task.projectId);
+    const projectDesc = project?.description || '';
+    const activity = store.getActivity(task.activityId);
+    const activityTitle = activity?.title || '';
+
+    // Extract tech/domain keywords from the task and project context
+    const contextText = `${projectDesc} ${activityTitle} ${task.title} ${task.description}`.toLowerCase();
+    const techKeywords = extractTechKeywords(contextText);
+    const domainKeywords = extractDomainKeywords(contextText);
+
     // Analyze review feedback
     if (task.reviewFeedback.length > 0) {
-      const feedbackText = task.reviewFeedback.map(f => f.feedback).join('\n');
-      const skillContent = `# ${task.title} — Review Lessons\n\n## Source\nTask: ${task.id}\nActivity: ${task.activityId}\n\n## Review Feedback\n${feedbackText}\n\n## Prevention\n- Review code for similar patterns\n- Add regression tests\n- Document edge cases\n\n_Generated by Pi CoreAI University_`;
+      const feedbackText = task.reviewFeedback.map(f => f.feedback).join('\n\n');
+      const reviewSkillContent = `# ${task.title} — Lessons Learned\n\n## Source\nTask: ${task.id}\nActivity: ${task.activityId}\nProject: ${projectDesc}\n\n## Review Feedback\n${feedbackText}\n\n## Key Takeaways\n- What went wrong: Analysis of issues found\n- How to fix: Steps taken to resolve\n- Prevention strategy: How to avoid similar issues\n\n## Technologies\n${techKeywords.join(', ') || 'General'}\n\n## Domain\n${domainKeywords.join(', ') || 'General'}\n\n_Generated by Pi CoreAI University on ${new Date().toISOString()}_`;
 
-      const skillName = `review-lessons-${generateUuid().slice(0, 6)}`;
-      store.writeSkill(skillName, skillContent, task.assignedAgentId);
-      skillsCreated++;
+      // Try to create a meaningful skill name from tech + domain
+      const primaryTech = techKeywords.slice(0, 2).join('_') || 'general';
+      const primaryDomain = domainKeywords.slice(0, 2).join('_') || 'development';
+
+      // Create or update a skill subject (tech + domain specific)
+      const subjectResult = store.upsertSkillSubject(primaryTech, primaryDomain, reviewSkillContent);
+      if (subjectResult.usageCount <= 1) {
+        skillsCreated++;
+      } else {
+        skillsUpdated++;
+      }
+
+      // Also create/update a general skill for the primary tech
+      if (techKeywords.length > 0) {
+        const techSkillContent = `# ${primaryTech}\n\n## Knowledge Sources\n- Task: ${task.id} (${projectDesc})\n\n## Review Feedback\n${feedbackText.slice(0, 500)}\n\n_Contributed by Pi CoreAI University_\n`;
+        const generalResult = store.upsertSkill(primaryTech, techSkillContent, 'general');
+        if (generalResult.usageCount <= 1) {
+          skillsCreated++;
+        } else {
+          skillsUpdated++;
+        }
+      }
     }
 
     // Analyze test failures
     if (task.testFeedback) {
-      const skillContent = `# ${task.title} — Test Lessons\n\n## Source\nTask: ${task.id}\n\n## Test Feedback\n${task.testFeedback}\n\n## Prevention\n- Add comprehensive tests\n- Cover edge cases\n\n_Generated by Pi CoreAI University_`;
+      const testSkillContent = `# ${task.title} — Test Lessons\n\n## Source\nTask: ${task.id}\nActivity: ${task.activityId}\nProject: ${projectDesc}\n\n## Test Feedback\n${task.testFeedback}\n\n## Key Takeaways\n- What failed: Test issues identified\n- How to fix: Resolution steps\n- Prevention: Testing strategies\n\n## Technologies\n${techKeywords.join(', ') || 'General'}\n\n## Domain\n${domainKeywords.join(', ') || 'General'}\n\n_Generated by Pi CoreAI University on ${new Date().toISOString()}_`;
 
-      const skillName = `test-lessons-${generateUuid().slice(0, 6)}`;
-      store.writeSkill(skillName, skillContent, task.assignedAgentId);
-      skillsCreated++;
+      const primaryTech = techKeywords.slice(0, 2).join('_') || 'general';
+      const primaryDomain = domainKeywords.slice(0, 2).join('_') || 'testing';
+
+      const testSubject = store.upsertSkillSubject(primaryTech, `testing_${primaryDomain}`, testSkillContent);
+      if (testSubject.usageCount <= 1) {
+        skillsCreated++;
+      } else {
+        skillsUpdated++;
+      }
     }
   }
 
-  log(`University complete: ${skillsCreated} skills created`);
+  const summary = store.getSkillsSummary();
+  log(`University complete: ${skillsCreated} new skills created, ${skillsUpdated} existing skills updated`);
+  log(`Skills summary: ${summary.skills} skills, ${summary.subjects} subjects (in ${Object.keys(summary.byCategory).length} categories)`);
+
   return {
     skillsCreated,
+    skillsUpdated,
     totalSkills: Array.from(store.skills.values()).length,
+    summary,
   };
+}
+
+/**
+ * Extract technology-related keywords from text.
+ */
+function extractTechKeywords(text) {
+  // Common tech patterns
+  const techPatterns = [
+    /\b(html|css|javascript|typescript|python|java|rust|go|ruby|php|swift|kotlin)\b/gi,
+    /\b(react|vue|angular|svelte|solid|nextjs|nuxt|remix|express|fastify|nestjs)\b/gi,
+    /\b(nodejs|deno|bun|spring|django|flask|rails|laravel|symfony)\b/gi,
+    /\b(postgres|mysql|sqlite|mongo|redis|supabase|firebase|prisma|drizzle)\b/gi,
+    /\b(docker|kubernetes|aws|gcp|azure|vercel|netlify|cloudflare)\b/gi,
+    /\b(rest|graphql|grpc|websocket|tcp|http|api)\b/gi,
+    /\b(git|github|gitlab|ci|cd|actions|jenkins)\b/gi,
+    /\b(linux|bash|unix|windows|macos|shell)\b/gi,
+    /\b(web|mobile|desktop|cli|serverless|microservice|monolith)\b/gi,
+  ];
+  const found = new Set();
+  for (const pattern of techPatterns) {
+    const matches = text.matchAll(pattern);
+    for (const m of matches) {
+      found.add(m[1].toLowerCase());
+    }
+  }
+  return Array.from(found).slice(0, 5);
+}
+
+/**
+ * Extract domain/business-area keywords from text.
+ */
+function extractDomainKeywords(text) {
+  const domainPatterns = [
+    /\b(ecommerce?|shop|store|payment|checkout|cart|order|inventory)\b/gi,
+    /\b(blog|cms|content|article|news|publishing|media)\b/gi,
+    /\b(social|chat|messaging|forum|community|feed|notification)\b/gi,
+    /\b(dashboard|analytics|reporting|monitoring|metrics|visualization)\b/gi,
+    /\b(auth|login|user|profile|account|permission|role|access)\b/gi,
+    /\b(search|index|catalog|listing|filter|recommendation)\b/gi,
+    /\b(calculator|form|survey|quiz|tool|utility|generator)\b/gi,
+    /\b(api|sdk|integration|webhook|cron|job|queue|worker)\b/gi,
+    /\b(education|learning|course|tutorial|docs|documentation)\b/gi,
+    /\b(health|medical|fitness|tracker|wellness|clinic|hospital)\b/gi,
+    /\b(finance|banking|budget|invoice|subscription|billing)\b/gi,
+    /\b(game|gaming|leaderboard|score|achievement|multiplayer)\b/gi,
+  ];
+  const found = new Set();
+  for (const pattern of domainPatterns) {
+    const matches = text.matchAll(pattern);
+    for (const m of matches) {
+      found.add(m[1].toLowerCase());
+    }
+  }
+  return Array.from(found).slice(0, 5);
+}
+
+/**
+ * Get skills list for CLI display.
+ */
+function getSkillsList() {
+  const summary = store.getSkillsSummary();
+  const allSkills = Array.from(store.skills.values());
+
+  return {
+    summary,
+    skills: allSkills
+      .filter(s => s.kind === 'skill')
+      .sort((a, b) => (b.usageCount || 0) - (a.usageCount || 0))
+      .map(s => ({
+        id: s.id,
+        name: s.name,
+        topic: s.topic,
+        category: s.category,
+        usageCount: s.usageCount,
+        source: s.source,
+        updatedAt: s.updatedAt,
+        contentPreview: s.content.slice(0, 120),
+      })),
+    subjects: allSkills
+      .filter(s => s.kind === 'skill-subject')
+      .sort((a, b) => (b.usageCount || 0) - (a.usageCount || 0))
+      .map(s => ({
+        id: s.id,
+        name: s.name,
+        topic: s.topic,
+        usageCount: s.usageCount,
+        source: s.source,
+        updatedAt: s.updatedAt,
+        contentPreview: s.content.slice(0, 120),
+      })),
+  };
+}
+
+/**
+ * Run skills deduplication.
+ */
+function runSkillsDedupe(params) {
+  const dryRun = params?.dryRun || false;
+  log(`Skills deduplication started (${dryRun ? 'dry-run' : 'live'})`);
+  const result = store.deduplicateLegacySkills(dryRun);
+  if (!dryRun) {
+    log(`Deduplication complete: ${result.removed} removed, ${result.created} created, ${result.merged} merged`);
+    for (const d of result.details) {
+      log(`  ${d}`);
+    }
+  }
+  return result;
 }
 
 // ─── Compact ────────────────────────────────────────────────────────────────
@@ -1303,8 +1796,17 @@ function getServiceStatus() {
 function startService() {
   const existing = getServiceStatus();
   if (existing.running) return { error: 'Already running', pid: existing.pid };
-  const tsxPath = new URL('../node_modules/.bin/tsx', import.meta.url).pathname;
-  const child = spawn(tsxPath, [process.argv[1], 'run'], { detached: true, stdio: 'ignore', env: { ...process.env } });
+  // Resolve tsx runner for TypeScript imports
+  const tsxCliPath = new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url).pathname;
+  const tsxBinPath = new URL('../node_modules/.bin/tsx', import.meta.url).pathname;
+  let runner = tsxCliPath;
+  if (!fs.existsSync(runner)) {
+    runner = fs.existsSync(tsxBinPath) ? tsxBinPath : process.execPath;
+    if (runner === process.execPath) {
+      log('Warning: tsx not found, falling back to node — .ts imports may fail');
+    }
+  }
+  const child = spawn(runner, [process.argv[1], 'run'], { detached: true, stdio: 'ignore', env: { ...process.env } });
   child.unref();
   fs.mkdirSync(STATE_DIR, { recursive: true });
   fs.writeFileSync(PID_FILE, String(child.pid));
@@ -1361,12 +1863,6 @@ async function runAutomationCycle() {
       if (elapsed >= RECONNECT_INTERVAL_MS) {
         await retryLoopTick();
       }
-    } else {
-      // Quick health check every minute
-      const elapsed = piClient.lastHealthCheckTime ? (Date.now() - piClient.lastHealthCheckTime) : 60001;
-      if (elapsed >= 60000) {
-        piClient.checkHealth().catch(() => {});
-      }
     }
 
     // 1. Stuck-work recovery
@@ -1378,16 +1874,29 @@ async function runAutomationCycle() {
     // 3. Develop dispatch: pending/assigned Tasks → assign to Worker-Agents, write context
     dispatchDevelop();
 
-    // 4. Review pass: submitted-for-review Tasks → Manager reviews (manual for now)
-    runReviewGate();
+    // Execute worker on all in-progress tasks using Pi
+    const inProgressTasks = store.getTasksByStatus('in-progress');
+    for (const task of inProgressTasks) {
+      try {
+        await executeWorkerTask(task);
+      } catch (err) {
+        log(`Error executing worker task ${task.id}: ${err.message}`);
+      }
+    }
 
-    // 5. Test pass: Activities where all Tasks review-passed → test (manual for now)
-    runTestGate();
+    // 4. Review pass: submitted-for-review Tasks → Manager reviews
+    await runReviewGate();
+
+    // 5. Test pass: Activities where all Tasks review-passed → test
+    await runTestGate();
 
     // 6. Manager capacity check
     checkManagerCapacity();
 
-    // 7. Daily University
+    // 7. Auto-complete: mark projects as done when all tasks/activities are complete
+    cleanupCompletedProjects();
+
+    // 8. Daily University
     const lastRun = getLastUniversityRun();
     if (now() - lastRun >= UNIVERSITY_INTERVAL_MS) {
       log('Daily University consolidation...');
@@ -1400,26 +1909,29 @@ async function runAutomationCycle() {
 }
 
 function handleStuckTasks() {
-  const inProgressTasks = store.getTasksByStatus('in-progress');
-  for (const task of inProgressTasks) {
-    const age = now() - task.updatedAt;
-    if (age > STUCK_TASK_TIMEOUT_MS) {
-      log(`Task ${task.id} ("${task.title}") stuck — resetting to pending`);
-      if (task.assignedAgentId) {
-        const agent = store.getAgent(task.assignedAgentId);
-        if (agent) {
-          agent.currentTaskIds = agent.currentTaskIds.filter(tid => tid !== task.id);
-          if (agent.currentTaskIds.length === 0) {
-            store.updateAgent(agent.id, { status: 'idle' });
+  const stuckStatuses = ['in-progress', 'assigned'];
+  for (const status of stuckStatuses) {
+    const tasks = store.getTasksByStatus(status);
+    for (const task of tasks) {
+      const age = now() - task.updatedAt;
+      if (age > STUCK_TASK_TIMEOUT_MS) {
+        log(`Task ${task.id} ("${task.title}") stuck in "${status}" — resetting to pending`);
+        if (task.assignedAgentId) {
+          const agent = store.getAgent(task.assignedAgentId);
+          if (agent) {
+            agent.currentTaskIds = agent.currentTaskIds.filter(tid => tid !== task.id);
+            store.updateAgent(agent.id, {
+              currentTaskIds: agent.currentTaskIds,
+              status: agent.currentTaskIds.length === 0 ? 'idle' : agent.status,
+            });
           }
-          store.writeRecord('agents', agent.id, agent);
         }
+        store.updateTask(task.id, {
+          status: 'pending',
+          assignedAgentId: null,
+          attemptCount: task.attemptCount + 1,
+        });
       }
-      store.updateTask(task.id, {
-        status: 'pending',
-        assignedAgentId: null,
-        attemptCount: task.attemptCount + 1,
-      });
     }
   }
 }
@@ -1529,55 +2041,7 @@ function dispatchDevelop() {
       } catch {}
     }
 
-    // Auto-implement if this is an "Implement" task
-    // (project is already declared above before the task instruction file)
-    const isImplement = task.title.toLowerCase().startsWith('implement');
-    if (isImplement) {
-      const filesCreated = autoImplementTask(task, project, activity);
-      if (filesCreated > 0) {
-        // Auto-advance the implement task through the workflow
-        store.updateTask(task.id, { status: 'in-progress' });
-
-        // Free the worker agent since we handled this automatically
-        worker.currentTaskIds = worker.currentTaskIds.filter(tid => tid !== task.id);
-        store.updateAgent(worker.id, { status: 'idle', currentTaskIds: worker.currentTaskIds });
-
-        // Submit for review (auto)
-        store.updateTask(task.id, { status: 'submitted-for-review' });
-        store.appendEvent({
-          timestamp: now(), actorAgentId: 'agent|kernel', projectId: task.projectId,
-          activityId: task.activityId, taskId: task.id,
-          type: 'task-submitted-for-review',
-          message: `Task "${task.title}" auto-submitted for review (auto-implemented)`,
-        });
-
-        // Approve review (auto)
-        store.updateTask(task.id, { status: 'review-passed' });
-        store.appendEvent({
-          timestamp: now(), actorAgentId: 'agent|kernel', projectId: task.projectId,
-          activityId: task.activityId, taskId: task.id,
-          type: 'review-pass',
-          message: `Task "${task.title}" auto-approved — passed review (auto-implemented)`,
-        });
-
-        // Mark done (auto)
-        store.updateTask(task.id, { status: 'done', completedAt: now() });
-        store.appendEvent({
-          timestamp: now(), actorAgentId: 'agent|kernel', projectId: task.projectId,
-          activityId: task.activityId, taskId: task.id,
-          type: 'test-pass',
-          message: `Task "${task.title}" auto-completed (auto-implemented)`,
-        });
-
-        log(`Task ${task.id} ("${task.title}") auto-implemented and completed in ${project?.workspacePath || '.'}`);
-
-        // Skip the normal in-progress flow for implement tasks
-        // (Review and Test tasks still need human or auto-advancement)
-        continue;
-      }
-    }
-
-    // Mark as in-progress for non-implement tasks (review, test) or fallback
+    // Mark as in-progress
     store.updateTask(task.id, { status: 'in-progress' });
 
     store.appendEvent({
@@ -1999,12 +2463,255 @@ function findAvailableWorker() {
   return null;
 }
 
-function runReviewGate() {
-  // Human-driven review — tasks wait for `cai task approve <id>`
-  // No auto-progression here.
+async function executeWorkerTask(task) {
+  const project = store.getProject(task.projectId);
+  if (!project) return;
+  const activity = store.getActivity(task.activityId);
+  if (!activity) return;
+  const worker = task.assignedAgentId ? store.getAgent(task.assignedAgentId) : null;
+  const workerName = worker?.name || 'agent|gen';
+
+  log(`[Automation] Worker ${workerName} executing task ${task.id} ("${task.title}")...`);
+
+  // Read plan and architecture
+  let planContent = '';
+  try {
+    planContent = fs.readFileSync(path.join(project.workspacePath, 'plan.md'), 'utf-8');
+  } catch {}
+  let archContent = '';
+  try {
+    archContent = fs.readFileSync(path.join(project.workspacePath, 'architecture.md'), 'utf-8');
+  } catch {}
+
+  // Read any existing review/test feedback
+  let feedbackContext = '';
+  if (task.reviewFeedback && task.reviewFeedback.length > 0) {
+    feedbackContext += `\nPrevious Review Feedback/Rejection comments:\n`;
+    for (const fb of task.reviewFeedback) {
+      feedbackContext += `- [Attempt ${fb.round}] (by ${fb.reviewerAgentId}): ${fb.feedback}\n`;
+    }
+  }
+  if (task.testFeedback) {
+    feedbackContext += `\nPrevious Test Feedback/Errors:\n- ${task.testFeedback}\n`;
+  }
+
+  // Construct prompt for the worker agent
+  const workerPrompt = `You are a professional coding agent assigned to implement a task.
+Task Title: ${task.title}
+Task Description:
+${task.description}
+
+Here is the Project Plan (plan.md):
+"""
+${planContent}
+"""
+
+Here is the Architecture (architecture.md):
+"""
+${archContent}
+"""
+${feedbackContext}
+
+Your goal is to write or update the code/files required for this task.
+Please specify the list of files to write or modify.
+For each file, respond in this format:
+--- START_FILE: path/to/file ---
+<content of the file>
+--- END_FILE: path/to/file ---
+
+Do not include any conversational text, explanations, or markdown formatting outside of the file blocks. Just output the file blocks.`;
+
+  if (!piClient || !piClient.isConnected) {
+    log(`[Automation] Pi not connected, skipping worker execution for task ${task.id}`);
+    return;
+  }
+
+  const response = await piSendPrompt(workerPrompt, 60000);
+  if (!response) {
+    log(`[Automation] Failed to get response from Pi for worker execution of task ${task.id}`);
+    return;
+  }
+
+  // Parse files and write them to the workspace
+  let filesCreatedCount = 0;
+  const fileRegex = /--- START_FILE:\s*([^\s-]+)\s*---([\s\S]*?)--- END_FILE:\s*\1\s*---/g;
+  let match;
+  while ((match = fileRegex.exec(response)) !== null) {
+    const filePath = match[1].trim();
+    const fileContent = match[2].trim();
+    const fullPath = path.join(project.workspacePath, filePath);
+    try {
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, fileContent, 'utf-8');
+      filesCreatedCount++;
+      log(`[Automation] Worker wrote file: ${filePath}`);
+    } catch (err) {
+      log(`[Automation] Failed to write file ${filePath}: ${err.message}`);
+    }
+  }
+
+  // Fallback parsing if the above strict regex failed (sometimes models output slightly different start/end patterns)
+  if (filesCreatedCount === 0) {
+    const lines = response.split('\n');
+    let currentFile = null;
+    let currentContent = [];
+    for (const line of lines) {
+      if (line.includes('START_FILE:')) {
+        const m = line.match(/START_FILE:\s*([^\s]+)/);
+        if (m) {
+          currentFile = m[1].trim().replace(/^-+|-+$/g, '');
+          currentContent = [];
+        }
+      } else if (line.includes('END_FILE:')) {
+        if (currentFile) {
+          const fullPath = path.join(project.workspacePath, currentFile);
+          try {
+            fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+            fs.writeFileSync(fullPath, currentContent.join('\n'), 'utf-8');
+            filesCreatedCount++;
+            log(`[Automation] Worker wrote file (fallback parse): ${currentFile}`);
+          } catch (err) {
+            log(`[Automation] Failed to write file ${currentFile}: ${err.message}`);
+          }
+          currentFile = null;
+        }
+      } else if (currentFile !== null) {
+        currentContent.push(line);
+      }
+    }
+  }
+
+  if (filesCreatedCount > 0) {
+    // Auto-advance task status to submitted-for-review
+    store.updateTask(task.id, { status: 'submitted-for-review' });
+    store.appendEvent({
+      timestamp: now(), actorAgentId: workerName, projectId: task.projectId,
+      activityId: task.activityId, taskId: task.id,
+      type: 'task-submitted-for-review',
+      message: `Task "${task.title}" submitted for review by ${workerName} (${filesCreatedCount} file(s) modified)`,
+    });
+  } else {
+    log(`[Automation] Worker response didn't contain valid file blocks for task ${task.id}. Response was: ${response.slice(0, 150)}...`);
+  }
+}
+
+async function runReviewGate() {
   const submittedTasks = store.getTasksByStatus('submitted-for-review');
-  if (submittedTasks.length > 0) {
-    log(`${submittedTasks.length} task(s) awaiting review approval. Use: cai task approve <id>`);
+  for (const task of submittedTasks) {
+    if (!piClient || !piClient.isConnected) continue;
+
+    const project = store.getProject(task.projectId);
+    if (!project) continue;
+    const manager = store.getAgent(project.managerAgentId);
+    const managerName = manager?.name || 'agent|kernel';
+
+    log(`[Automation] ${managerName} reviewing task ${task.id} ("${task.title}")...`);
+
+    // Read plan, architecture, and files in the workspace
+    let planContent = '';
+    try {
+      planContent = fs.readFileSync(path.join(project.workspacePath, 'plan.md'), 'utf-8');
+    } catch {}
+    let archContent = '';
+    try {
+      archContent = fs.readFileSync(path.join(project.workspacePath, 'architecture.md'), 'utf-8');
+    } catch {}
+
+    // Find files in workspace
+    let filesSummary = '';
+    try {
+      const getFilesRecursively = (dir, depth = 0) => {
+        if (depth > MAX_RECURSIVE_DEPTH) return [];
+        let results = [];
+        try {
+          const list = fs.readdirSync(dir);
+          for (const file of list) {
+            if (file.startsWith('.') || file === 'node_modules') continue;
+            const fullPath = path.join(dir, file);
+            const stat = fs.statSync(fullPath);
+            if (stat && stat.isDirectory()) {
+              results = results.concat(getFilesRecursively(fullPath, depth + 1));
+            } else {
+              results.push(fullPath);
+            }
+          }
+        } catch {}
+        return results;
+      };
+      const files = getFilesRecursively(project.workspacePath);
+      for (const f of files) {
+        const relativePath = path.relative(project.workspacePath, f);
+        if (relativePath === 'plan.md' || relativePath === 'architecture.md') continue;
+        const content = fs.readFileSync(f, 'utf-8');
+        filesSummary += `\n--- FILE: ${relativePath} ---\n${content}\n`;
+      }
+    } catch (err) {
+      log(`[Automation] Error reading project files for review: ${err.message}`);
+    }
+
+    const reviewPrompt = `You are the Kernel Agent reviewing code implemented by a worker agent.
+Task Title: ${task.title}
+Task Description: ${task.description}
+
+Project Plan:
+${planContent}
+
+Project Architecture:
+${archContent}
+
+Here is the code written by the worker agent:
+${filesSummary}
+
+Your job is to review the code.
+Does the code implement the requirements of this task correctly and follow the architecture?
+- If YES and the code is correct, respond with exactly "APPROVED" on the first line.
+- If NO or there are bugs/missing features, respond with "REJECTED" on the first line, followed by detailed comments, errors, and fixes required.`;
+
+    try {
+      const response = await piSendPrompt(reviewPrompt, 45000);
+      if (!response) continue;
+
+      const lines = response.trim().split('\n');
+      const verdict = lines[0].trim().toUpperCase();
+
+      if (verdict.startsWith('APPROVED')) {
+        store.updateTask(task.id, { status: 'review-passed' });
+        store.appendEvent({
+          timestamp: now(), actorAgentId: managerName, projectId: task.projectId,
+          activityId: task.activityId, taskId: task.id,
+          type: 'review-pass',
+          message: `Task "${task.title}" approved by ${managerName}`,
+        });
+        log(`[Automation] Task ${task.id} review APPROVED by ${managerName}`);
+      } else {
+        const feedback = lines.slice(1).join('\n').trim() || 'Code does not meet requirements';
+        const round = (task.reviewFeedback?.length || 0) + 1;
+        const feedbackEntry = {
+          timestamp: now(),
+          reviewerAgentId: managerName,
+          feedback,
+          round
+        };
+        const reviewFeedback = task.reviewFeedback || [];
+        reviewFeedback.push(feedbackEntry);
+
+        store.updateTask(task.id, {
+          status: 'in-progress',
+          attemptCount: task.attemptCount + 1,
+          reviewFeedback
+        });
+
+        store.appendEvent({
+          timestamp: now(), actorAgentId: managerName, projectId: task.projectId,
+          activityId: task.activityId, taskId: task.id,
+          type: 'review-fail',
+          message: `Task "${task.title}" review REJECTED by ${managerName}: ${feedback.slice(0, 100)}...`,
+        });
+        log(`[Automation] Task ${task.id} review REJECTED by ${managerName}. Feedback round ${round}.`);
+      }
+    } catch (err) {
+      log(`[Automation] Error during review of task ${task.id}: ${err.message}`);
+    }
   }
 }
 
@@ -2097,17 +2804,135 @@ function doneTask(id) {
   return { success: true, task: store.getTask(task.id) };
 }
 
-function runTestGate() {
-  // Human-driven test — tasks wait for `cai task done <id>`
-  // Check if all tasks in an activity are review-passed, but don't auto-complete
+async function runTestGate() {
   const activities = Array.from(store.activities.values()).filter(a => a.status === 'in-progress');
   for (const activity of activities) {
     const tasks = store.getTasksByActivity(activity.id);
-    const allReviewPassed = tasks.every(t => t.status === 'review-passed' || t.status === 'done');
-    const allDone = tasks.every(t => t.status === 'done');
+    if (tasks.length === 0) continue;
 
-    if (allDone && tasks.length > 0) {
-      // All tasks done — complete the activity
+    // Check if any tasks are ready for testing (in status review-passed)
+    const reviewPassedTasks = tasks.filter(t => t.status === 'review-passed');
+    for (const task of reviewPassedTasks) {
+      if (!piClient || !piClient.isConnected) continue;
+
+      const project = store.getProject(task.projectId);
+      if (!project) continue;
+      const manager = store.getAgent(project.managerAgentId);
+      const managerName = manager?.name || 'agent|kernel';
+
+      log(`[Automation] ${managerName} testing task ${task.id} ("${task.title}")...`);
+
+      // Read plan, architecture, and files
+      let planContent = '';
+      try {
+        planContent = fs.readFileSync(path.join(project.workspacePath, 'plan.md'), 'utf-8');
+      } catch {}
+      let archContent = '';
+      try {
+        archContent = fs.readFileSync(path.join(project.workspacePath, 'architecture.md'), 'utf-8');
+      } catch {}
+
+      let filesSummary = '';
+      try {
+        const getFilesRecursively = (dir, depth = 0) => {
+          if (depth > MAX_RECURSIVE_DEPTH) return [];
+          let results = [];
+          try {
+            const list = fs.readdirSync(dir);
+            for (const file of list) {
+              if (file.startsWith('.') || file === 'node_modules') continue;
+              const fullPath = path.join(dir, file);
+              const stat = fs.statSync(fullPath);
+              if (stat && stat.isDirectory()) {
+                results = results.concat(getFilesRecursively(fullPath, depth + 1));
+              } else {
+                results.push(fullPath);
+              }
+            }
+          } catch {}
+          return results;
+        };
+        const files = getFilesRecursively(project.workspacePath);
+        for (const f of files) {
+          const relativePath = path.relative(project.workspacePath, f);
+          if (relativePath === 'plan.md' || relativePath === 'architecture.md') continue;
+          const content = fs.readFileSync(f, 'utf-8');
+          filesSummary += `\n--- FILE: ${relativePath} ---\n${content}\n`;
+        }
+      } catch (err) {
+        log(`[Automation] Error reading project files for test: ${err.message}`);
+      }
+
+      const testPrompt = `You are the Kernel Agent performing functional testing/verification of the implemented task.
+Task Title: ${task.title}
+Task Description: ${task.description}
+
+Project Plan:
+${planContent}
+
+Project Architecture:
+${archContent}
+
+Here is the codebase:
+${filesSummary}
+
+Perform functional validation. Does the code pass testing?
+- If YES, respond with exactly "PASSED" on the first line.
+- If NO, respond with "FAILED" on the first line, followed by details of test failures, errors, or issues found.`;
+
+      try {
+        const response = await piSendPrompt(testPrompt, 45000);
+        if (!response) continue;
+
+        const lines = response.trim().split('\n');
+        const verdict = lines[0].trim().toUpperCase();
+
+        if (verdict.startsWith('PASSED')) {
+          store.updateTask(task.id, { status: 'done', completedAt: now() });
+
+          // Free the worker agent
+          if (task.assignedAgentId) {
+            const agent = store.getAgent(task.assignedAgentId);
+            if (agent) {
+              agent.currentTaskIds = agent.currentTaskIds.filter(tid => tid !== task.id);
+              if (agent.currentTaskIds.length === 0) {
+                store.updateAgent(agent.id, { status: 'idle', currentTaskIds: [] });
+              }
+            }
+          }
+
+          store.appendEvent({
+            timestamp: now(), actorAgentId: managerName, projectId: task.projectId,
+            activityId: task.activityId, taskId: task.id,
+            type: 'test-pass',
+            message: `Task "${task.title}" testing PASSED by ${managerName}`,
+          });
+          log(`[Automation] Task ${task.id} testing PASSED by ${managerName}`);
+        } else {
+          const feedback = lines.slice(1).join('\n').trim() || 'Testing failed';
+          store.updateTask(task.id, {
+            status: 'in-progress',
+            attemptCount: task.attemptCount + 1,
+            testFeedback: feedback
+          });
+
+          store.appendEvent({
+            timestamp: now(), actorAgentId: managerName, projectId: task.projectId,
+            activityId: task.activityId, taskId: task.id,
+            type: 'test-fail',
+            message: `Task "${task.title}" testing FAILED by ${managerName}: ${feedback.slice(0, 100)}...`,
+          });
+          log(`[Automation] Task ${task.id} testing FAILED by ${managerName}`);
+        }
+      } catch (err) {
+        log(`[Automation] Error during testing of task ${task.id}: ${err.message}`);
+      }
+    }
+
+    // Now check if all tasks in the activity are done
+    const updatedTasks = store.getTasksByActivity(activity.id);
+    const allDone = updatedTasks.length > 0 && updatedTasks.every(t => t.status === 'done');
+    if (allDone) {
       store.updateActivity(activity.id, { status: 'complete' });
       store.appendEvent({
         timestamp: now(), actorAgentId: activity.projectId, projectId: activity.projectId,
@@ -2134,8 +2959,6 @@ function runTestGate() {
       }
 
       log(`Activity ${activity.id} ("${activity.title}") completed`);
-    } else if (allReviewPassed && tasks.length > 0) {
-      log(`Activity ${activity.id} — all tasks reviewed, waiting for: cai task done <task-id>`);
     }
   }
 }
@@ -2179,6 +3002,67 @@ function checkManagerCapacity() {
   const activeProjects = store.getAllProjects().filter(p => p.status === 'active');
   log(`Capacity check: ${activeProjects.length} active projects, ${agents.filter(a => a.role === 'pm').length} PMs, ${agents.filter(a => a.role === 'worker').length} workers`);
 }
+
+/**
+ * Auto-complete: check each active project. If all activities are complete
+ * and all tasks are done, mark the project complete and delete all its
+ * activities and tasks from the store (keeping only the project record as
+ * 'complete' for history).
+ */
+function cleanupCompletedProjects() {
+  const activeProjects = store.getAllProjects().filter(p => p.status === 'active');
+
+  for (const project of activeProjects) {
+    const activities = store.getActivitiesByProject(project.id);
+    const tasks = store.getTasksByProject(project.id);
+
+    if (activities.length === 0 && tasks.length === 0) continue;
+
+    const hasPendingWork = tasks.some(t => t.status !== 'done');
+
+    if (hasPendingWork) {
+      continue;
+    }
+
+    for (const act of activities) {
+      store.updateActivity(act.id, { status: 'complete' });
+    }
+
+    store.updateProject(project.id, { status: 'complete', completedAt: now() });
+
+    const mgr = store.getAgent(project.managerAgentId);
+    if (mgr) {
+      mgr.managingProjectIds = mgr.managingProjectIds.filter(pid => pid !== project.id);
+      store.updateAgent(mgr.id, { managingProjectIds: mgr.managingProjectIds });
+    }
+
+    store.appendEvent({
+      timestamp: now(), actorAgentId: project.managerAgentId, projectId: project.id,
+      activityId: null, taskId: null,
+      type: 'project-complete',
+      message: 'Project ' + project.id + ' auto-completed - all ' + tasks.length + ' tasks done across ' + activities.length + ' activities',
+    });
+
+    log('Project ' + project.id + ' auto-completed - cleaning up ' + tasks.length + ' tasks, ' + activities.length + ' activities');
+
+    for (const task of tasks) {
+      if (task.assignedAgentId) {
+        const a = store.getAgent(task.assignedAgentId);
+        if (a) {
+          a.currentTaskIds = a.currentTaskIds.filter(tid => tid !== task.id);
+          if (a.currentTaskIds.length === 0) store.updateAgent(a.id, { status: 'idle', currentTaskIds: [] });
+          else store.updateAgent(a.id, { currentTaskIds: a.currentTaskIds });
+        }
+      }
+      store.deleteTask(task.id);
+    }
+
+    for (const act of activities) {
+      store.deleteActivity(act.id);
+    }
+  }
+}
+
 
 function getLastUniversityRun() {
   try {

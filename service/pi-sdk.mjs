@@ -82,58 +82,46 @@ function log(msg) {
  * message_end events with a message.content array of text blocks.
  */
 function captureResponse(session) {
-  return new Promise((resolve, reject) => {
-    const parts = [];
-    let errorMsg = null;
-    let messageEndCount = 0;
+  const parts = [];
+  let errorMsg = null;
+  let messageEndCount = 0;
 
-    const unsubscribe = session.subscribe((event) => {
-      switch (event.type) {
-        case 'message_end': {
-          // Only capture assistant messages (skip user's own prompt text)
-          if (event.message && event.message.role === 'assistant' && event.message.content && Array.isArray(event.message.content)) {
-            for (const block of event.message.content) {
-              if (block && block.type === 'text' && typeof block.text === 'string') {
-                parts.push(block.text);
-              }
+  const unsubscribe = session.subscribe((event) => {
+    switch (event.type) {
+      case 'message_end': {
+        // Only capture assistant messages (skip user's own prompt text)
+        if (event.message && event.message.role === 'assistant' && event.message.content && Array.isArray(event.message.content)) {
+          for (const block of event.message.content) {
+            if (block && block.type === 'text' && typeof block.text === 'string') {
+              parts.push(block.text);
             }
           }
-          // Check for errors in the message
-          if (event.message && event.message.errorMessage) {
-            errorMsg = event.message.errorMessage;
-          }
-          if (event.message?.stopReason === 'error' || event.message?.stopReason === 'rate_limited') {
-            errorMsg = errorMsg || `Model stopped: ${event.message.stopReason}`;
-          }
-          messageEndCount++;
-          break;
         }
-        case 'agent_end': {
-          // Session finished processing — resolve with what we have
-          break;
+        // Check for errors in the message
+        if (event.message && event.message.errorMessage) {
+          errorMsg = event.message.errorMessage;
         }
-        case 'turn_end': {
-          // Turn completed — could resolve here if we don't expect more turns
-          break;
+        if (event.message?.stopReason === 'error' || event.message?.stopReason === 'rate_limited') {
+          errorMsg = errorMsg || `Model stopped: ${event.message.stopReason}`;
         }
+        messageEndCount++;
+        break;
       }
-    });
-
-    // Wait for the session to become idle (prompt complete)
-    session.agent.waitForIdle().then(() => {
-      unsubscribe();
-      if (errorMsg) {
-        reject(new Error(errorMsg));
-      } else if (parts.length === 0 && messageEndCount === 0) {
-        reject(new Error('No response received from model'));
-      } else {
-        resolve(parts.join('').trim());
-      }
-    }).catch((err) => {
-      unsubscribe();
-      reject(err);
-    });
+    }
   });
+
+  return {
+    unsubscribe,
+    getResult: () => {
+      if (errorMsg) {
+        throw new Error(errorMsg);
+      }
+      if (parts.length === 0 && messageEndCount === 0) {
+        throw new Error('No response received from model');
+      }
+      return parts.join('').trim();
+    }
+  };
 }
 
 // ─── PiClient ───────────────────────────────────────────────────────────────
@@ -227,19 +215,10 @@ export class PiClient {
         return true;
       }
 
-      // Model failed — try fallback to free models
-      log(`Model ${this._model} failed health check, trying fallback models...`);
-      const fallbackModel = await this._findFallbackModel();
-      if (fallbackModel) {
-        this._model = fallbackModel;
-        this._connected = true;
-        this._setStatus('connected');
-        this._lastError = null;
-        log(`Connected to pi using fallback model: ${this._model}`);
-        return true;
-      }
-
-      this._setStatus('disconnected', 'No working model found');
+      // Model failed — never fallback to a different model automatically
+      const errMsg = `Model "${this._model}" failed — try a different model with "cai model" or fix API keys`;
+      this._setStatus('disconnected', errMsg);
+      log(errMsg);
       return false;
     } catch (err) {
       this._setStatus('disconnected', err.message);
@@ -290,6 +269,7 @@ export class PiClient {
    */
   async sendPrompt(prompt, options = {}) {
     const timeoutMs = options.timeoutMs || 30000;
+    const modelOverride = options.model || null;
 
     // Ensure we're connected
     if (!this._connected) {
@@ -310,7 +290,7 @@ export class PiClient {
         // Track this retry
         this._trackRetry();
 
-        const result = await this._doPrompt(prompt, timeoutMs);
+        const result = await this._doPrompt(prompt, timeoutMs, modelOverride);
 
         // Reset retry count on success
         this._retryCount = 0;
@@ -319,20 +299,9 @@ export class PiClient {
         lastError = err;
         log(`Prompt failed (attempt ${attempt + 1}): ${err.message}`);
 
-        // Try to fallback to another model
-        if (!options.noRetry) {
-          const fallback = await this._findFallbackModel(this._model);
-          if (fallback && fallback !== this._model) {
-            this._model = fallback;
-            log(`Switching to fallback model: ${this._model}`);
-            continue;
-          }
-        }
-
-        // If we get here, all attempts failed
+        // Retry once with reconnection (same model, no fallback)
         if (attempt === 0 && !options.noRetry) {
-          // Try reconnecting
-          log('Attempting reconnection...');
+          log('Attempting reconnection with current model...');
           const ok = await this.connect();
           if (ok) continue;
         }
@@ -351,11 +320,14 @@ export class PiClient {
    */
   /**
    * Resolve a model name to a Model object from the registry.
-   * Handles virtual models like "openrouter/free" by falling back to available models.
-   * Prefers fast/cheap models for the fallback.
+   * Searches in order: registry lookup, available models, SDK built-in catalog.
+   * Returns null if the exact model cannot be found — never substitutes a different model.
    */
   async _resolveModel(modelName) {
     if (!this._modelRegistry) return null;
+
+    // Ensure models are loaded/cached in registry
+    await this._getCachedAvailable();
 
     // Try direct lookup first (provider/id split)
     const parts = modelName.split('/');
@@ -364,21 +336,35 @@ export class PiClient {
       model = this._modelRegistry.find(parts[0], parts.slice(1).join('/'));
     }
 
+    // If not found, try using parts[0] as provider and the full modelName as the model ID
+    if (!model && parts.length >= 2) {
+      model = this._modelRegistry.find(parts[0], modelName);
+    }
+
     // If not found, try the full string as-is
     if (!model) {
       model = this._modelRegistry.find(modelName, '');
     }
 
-    // If still not found, fall back to best available model
+    // If still not found, search available models by exact ID match
     if (!model) {
       const cached = await this._getCachedAvailable();
       if (cached && cached.length > 0) {
-        // Sort by preference and pick the best one
-        const sorted = [...cached].sort((a, b) => this._scoreModel(b.id) - this._scoreModel(a.id));
-        model = sorted[0];
+        // First try exact ID match (handles names without '/' separator, e.g. ollama models)
+        model = cached.find(m => m.id === modelName) || null;
       }
     }
 
+    // If still not found, try Pi SDK's built-in model catalog
+    // (handles virtual/built-in models like openrouter/free that exist in the Pi SDK
+    // but aren't in the user's models.json)
+    if (!model && parts.length >= 2 && typeof getModel === 'function') {
+      try {
+        model = getModel(parts[0], parts.slice(1).join('/'));
+      } catch {}
+    }
+
+    // Never fall back to a different model — if exact resolution failed, return null
     return model;
   }
 
@@ -396,7 +382,7 @@ export class PiClient {
     return this._availableCache;
   }
 
-  async _doPrompt(prompt, timeoutMs) {
+  async _doPrompt(prompt, timeoutMs, modelOverride) {
     // Create in-memory settings (no file I/O)
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: false },
@@ -404,16 +390,16 @@ export class PiClient {
     });
 
     // Resolve the model from the registry
-    const model = await this._resolveModel(this._model);
+    const modelToUse = modelOverride || this._model;
+    const model = await this._resolveModel(modelToUse);
 
     if (!model) {
-      throw new Error(`Model "${this._model}" not found in registry and no available models`);
+      throw new Error(`Model "${modelToUse}" not found in registry and no available models`);
     }
 
     // Create a fresh in-memory session
     const { session } = await createAgentSession({
       model,
-      thinkingLevel: 'off',
       tools: [], // No tools needed for simple prompts
       authStorage: this._authStorage,
       modelRegistry: this._modelRegistry,
@@ -423,9 +409,7 @@ export class PiClient {
     });
 
     // Capture the response
-    const responsePromise = captureResponse(session);
-    // Suppress unhandled rejection if session.prompt() throws before responsePromise resolves
-    responsePromise.catch(() => {});
+    const capturer = captureResponse(session);
 
     // Send the prompt with timeout
     const timeoutPromise = new Promise((_, reject) => {
@@ -434,17 +418,60 @@ export class PiClient {
 
     try {
       await session.prompt(prompt);
-      const result = await Promise.race([responsePromise, timeoutPromise]);
-      return result;
+      await Promise.race([
+        session.agent.waitForIdle(),
+        timeoutPromise
+      ]);
+      return capturer.getResult();
     } finally {
+      capturer.unsubscribe();
       session.dispose();
     }
+  }
+
+  /**
+   * Get list of available models from modelRegistry.
+   */
+  async getAvailableModels() {
+    if (!this._authStorage) {
+      this._authStorage = AuthStorage.create(path.join(this._agentDir, 'auth.json'));
+    }
+    if (!this._modelRegistry) {
+      this._modelRegistry = ModelRegistry.create(this._authStorage, path.join(this._agentDir, 'models.json'));
+    }
+    const available = await this._getCachedAvailable();
+    if (!available) return [];
+
+    // Build a provider map from models.json (parent keys = provider names)
+    const modelsJsonPath = path.join(this._agentDir, 'models.json');
+    let providerMap = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(modelsJsonPath, 'utf-8'));
+      if (raw && raw.providers) {
+        for (const [providerName, providerConfig] of Object.entries(raw.providers)) {
+          if (providerConfig && providerConfig.models) {
+            for (const modelObj of providerConfig.models) {
+              if (modelObj.id) {
+                providerMap[modelObj.id] = providerName;
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+
+    return available.map(m => {
+      // Try SDK's provider field, then models.json map, then extract from ID
+      const parts = m.id.split('/');
+      const provider = m.provider || providerMap[m.id] || (parts.length >= 2 ? parts[0] : '');
+      return { id: m.id, provider };
+    });
   }
 
   // ─── Health Checking ──
 
   /**
-   * Test a model by sending "hi" and checking for a valid response.
+   * Test a model by sending a prompt and checking if the response indicates it works.
    */
   async _testModel(modelName) {
     try {
@@ -459,7 +486,6 @@ export class PiClient {
 
       const { session } = await createAgentSession({
         model,
-        thinkingLevel: 'off',
         tools: [],
         authStorage: this._authStorage,
         modelRegistry: this._modelRegistry,
@@ -469,67 +495,33 @@ export class PiClient {
       });
 
       try {
-        const responsePromise = captureResponse(session);
-        // Suppress unhandled rejection if session.prompt() throws before responsePromise resolves
-        responsePromise.catch(() => {});
-        await session.prompt('hi');
-        const result = await Promise.race([
-          responsePromise,
-          new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 10000)),
+        const capturer = captureResponse(session);
+        const timeoutPromise = new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('Timeout')), 10000);
+        });
+
+        // Prompt model to respond with "works" to check functional capacity
+        await session.prompt('Respond with exactly the word "works"');
+        
+        await Promise.race([
+          session.agent.waitForIdle(),
+          timeoutPromise,
         ]);
-        return result && result.length > 0;
+        
+        const result = capturer.getResult();
+        
+        // Cleanup listener early
+        capturer.unsubscribe();
+
+        // Only check if pi prompt gave response that it works (contains works or non-empty response)
+        return result && (result.toLowerCase().includes('works') || result.length > 0);
       } finally {
         session.dispose();
       }
-    } catch {
+    } catch (err) {
+      log(`_testModel for ${modelName} failed with error: ${err.message || err}`);
+      if (err.stack) log(err.stack);
       return false;
-    }
-  }
-
-  /**
-   * Score a model ID for fallback preference.
-   * Higher score = more preferred (faster/cheaper models first).
-   */
-  _scoreModel(id) {
-    if (id.includes('gemini') && (id.includes('flash') || id.includes('2.0-flash') || id.includes('2.5-flash'))) return 5;
-    if (id.includes('claude') && (id.includes('haiku') || id.includes('3-haiku') || id.includes('3-5-haiku'))) return 4;
-    if (id.includes('gemini') && !id.includes('pro')) return 3;
-    if (id.includes('llama') && (id.includes('8b') || id.includes('small') || id.includes('3.1-8b'))) return 2;
-    if (id.includes(':free') || id.includes('free')) return 1;
-    return 0;
-  }
-
-  /**
-   * Find a working fallback model from available models.
-   * Tries at most MAX_FALLBACK_ATTEMPTS models to avoid long timeouts.
-   * Prefers fast/cheap models (gemini flash, haiku, etc.), then any.
-   */
-  async _findFallbackModel(excludeModel) {
-    const MAX_FALLBACK_ATTEMPTS = 15;
-    try {
-      const available = await this._getCachedAvailable();
-      if (!available || available.length === 0) return null;
-
-      // Sort by preference score, filter out excluded model
-      const sorted = available
-        .filter(m => m.id !== excludeModel)
-        .sort((a, b) => this._scoreModel(b.id) - this._scoreModel(a.id));
-
-      // Try at most MAX_FALLBACK_ATTEMPTS models
-      const candidates = sorted.slice(0, MAX_FALLBACK_ATTEMPTS);
-      log(`Fallback: trying ${candidates.length} model(s) (${MAX_FALLBACK_ATTEMPTS} max)`);
-
-      for (const m of candidates) {
-        const ok = await this._testModel(m.id);
-        if (ok) {
-          log(`  Fallback model works: ${m.id}`);
-          return m.id;
-        }
-      }
-      log('  No fallback model found');
-      return null;
-    } catch {
-      return null;
     }
   }
 
@@ -554,18 +546,9 @@ export class PiClient {
         return true;
       }
 
-      // Model failed — try fallback
-      log(`Health check failed for ${this._model}, trying fallback...`);
-      const fallback = await this._findFallbackModel(this._model);
-      if (fallback) {
-        this._model = fallback;
-        this._setStatus('connected');
-        this._lastError = null;
-        log(`Switched to fallback model: ${this._model}`);
-        return true;
-      }
-
-      this._setStatus('disconnected', 'Health check failed');
+      // Model failed — stay disconnected, never switch models automatically
+      log(`Health check failed for ${this._model} — disconnecting`);
+      this._setStatus('disconnected', `Health check failed for "${this._model}"`);
       return false;
     } catch (err) {
       this._setStatus('disconnected', err.message);
@@ -644,18 +627,9 @@ export class PiClient {
         return true;
       }
 
-      // Try fallback
-      const fallback = await this._findFallbackModel(this._model);
-      if (fallback) {
-        this._model = fallback;
-        this._connected = true;
-        this._setStatus('connected');
-        this._lastError = null;
-        log(`Reconnected with fallback model: ${this._model}`);
-        return true;
-      }
-
-      this._setStatus('disconnected', 'Reconnection failed — no working model');
+      // Reconnection with current model failed — never switch models automatically
+      log(`Reconnection failed for ${this._model} — model not available`);
+      this._setStatus('disconnected', `Reconnection failed — model "${this._model}" unavailable`);
       return false;
     } catch (err) {
       this._setStatus('disconnected', err.message);

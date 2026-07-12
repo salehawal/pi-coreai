@@ -75,3 +75,25 @@ add cai connect to connect to pi
 guide line:
 this extension extends the core standards of pi, and it works with pi over sdk
 build and zip it to donwload
+
+-------
+
+  1- use pi prompt to create a 2 word project name seperated by "_" using the prompt, then create project folder
+  2- create project plan using pi with clear tasks and save it in the project folder, name it plan.md
+  3- create architecture.md using aseel and save it in project folder
+  4- order kernel agent to start the project by pasing to him booth created files plan and architecture, he shoudl create tasks and activites and assign agents to each task, they will work
+  and request approval from kernel agent after review, if completed it will be marked done, if not it will be returned with comments or erros to fix to the agent and he will repeat the poces
+  5- once all tasks is completed, project is done, and it will be cleared from status dashboard
+  6- clear cai status dashboard from old projects data, tasks and activities, only active projects and its details can be visible, with a short 1 line summary of all projects,activites tasks
+  done today even if it is done
+  7- it is important to understand that an activite, is just a group of related tasks organized by kernel agent
+  8- kernel agent can assing a project to a pm to do his job if he is working in 3 active projects, pm limit he can handle 3 projects, this limit can be set from cai config
+-----------------------------------
+
+in cai status there is 3 categoreis on info:
+System Inof:
+University stats, System resource bars (CPU/RAM/Disk/Load)
+Daily Inof:
+Stats for Projects, Activities, Task [InProgress,Active,Done]
+Active Projects Info:
+Task color bar chart, Activity Feed, Agent Hierarchy, Project | Activity | Task

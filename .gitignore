@@ -36,3 +36,10 @@ build/
 *.sw?
 .DS_Store
 Thumbs.db
+
+# Web Dashboard elements (leftover from preview/dashboard - not part of core project)
+server.ts
+vite.config.ts
+index.html
+src/
+

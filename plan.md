@@ -1,448 +1,225 @@
-# CoreAI — App Documentation
+# Pi CoreAI — Minimal In-Pi Extension Plan (v4)
 
-**CLI command:** `cai`
-**Background service name:** `coreai`
-**Host platform:** `pi.dev` extension (Node.js + TypeScript)
+**Host:** `pi.dev` extension only — **no standalone CLI, no separate service binary**
+**Entry points:** `/goal`, `/coreai` (all run inside `pi`)
+**Unattended mode:** `pi --coreai` (headless flag on the pi binary itself), designed to be invoked by **cron**
+**Design principle:** smallest possible surface area — one agent type at the top, no middle-management layer, no long-lived analysis subsystem
 
 ---
 
 ## Revision Note
 
-This document has been updated to reflect the **current implemented state** of the CoreAI app (July 4, 2026). All 8 core requirements, all prior todos, and all planned phases have been implemented and verified working. The document now serves as **living documentation** of what the app does, not a forward-looking build plan.
+v4 is a ground-up simplification of v3. It strips CoreAI down to its essential loop:
 
-### Key structural decisions (implemented)
-
-1. **No database.** SQLite/`better-sqlite3` is dropped. State is stored as plain files (JSON per record, NDJSON for the event log, Markdown for narrative artifacts) — see §9.
-2. **Installation is pi-driven.** The user runs pi's own extension install flow; the post-install hook runs `cai init` automatically. `cai init` also exists as a manual repair command.
-3. **Project → Activity → Task hierarchy** with **research, develop, review, test** lifecycle, mapped onto a **Manager / Worker-Agent** relationship — see §5.
+- **No Activities.** `Project → Task` only, two levels instead of three.
+- **No PM Agents.** A single **Kernel Agent** manages every Project directly. No spawn requests, no approve/deny.
+- **No University.** Replaced by a lightweight **Research** step that runs per-agent, triggered by that agent's own completed/failed Tasks — it tunes the agent's skill file, nothing more.
+- **Agent reuse is mandatory.** Before creating any agent, CoreAI checks whether a matching agent already exists (by profession/skill) and reuses it. Agents are created once and kept.
+- **Cron-native headless mode.** `pi --coreai` is a single-pass, run-to-completion invocation: it processes whatever is due, then exits. Continuous operation comes from a cron schedule calling it repeatedly — CoreAI itself has no internal scheduler or loop-forever daemon.
+- **Status bar integration.** Pi's own status bar shows a compact `coreai[P=x,T=y | A=z]` indicator whenever CoreAI has active state, in addition to the fuller `/coreai` panel.
+- **Codebase cleanup as a standing final step.** Once a Project's Tasks are all done, CoreAI reuses (or creates once) a `cleanup` agent whose job is to scan the codebase for dead code and unused npm packages and submit a cleanup Task before the Project is considered complete.
 
 ---
 
 ## 1. Vision
 
-CoreAI is a **pi.dev extension** that turns `pi` into an autonomous, supervised agentic coding workforce, operated from the terminal. A human defines goals; a **Manager** (the Kernel Agent, or a PM Agent it delegates to) breaks each goal into **Activities**, researches and plans each Activity, assigns the resulting **Tasks** to Worker-Agents, and only marks an Activity complete after every task passes review and the whole Activity passes testing. Everything is observable and steerable via the `cai` CLI, and the `coreai` service keeps working in the background even when no terminal is attached.
+CoreAI turns `pi` into a small, supervised, autonomous coding loop. A human types `/goal` inside pi, describes what they want built, and the **Kernel Agent** breaks it into **Tasks**, assigns each to a **Worker-Agent**, and only marks a Task done after it passes review. There is exactly one layer of management (Kernel) and one layer of execution (Worker-Agents) — nothing in between.
 
-CoreAI is strictly **additive** to `pi`: it never replaces or forks pi's core behavior. It uses pi's own native agents, skills, and sessions wherever possible, and only extends pi with new concepts (Goals, Activities, Tasks, Events, the Manager/Worker hierarchy) where pi has no equivalent.
-
----
-
-## 2. Installation Model ✅ (Implemented)
-
-CoreAI installs as a standard **pi extension**. The flow is:
-
-1. The user installs CoreAI via pi's extension flow (e.g. `pi install <coreai-package>`).
-2. The post-install hook (`service/install-daemon.mjs`) runs automatically and:
-   - Creates CoreAI's data directory (`~/.pi/extensions/pi-coreai/`, see §9)
-   - Installs the `cai` CLI binary globally (added to `PATH`)
-   - Registers and starts the `coreai` background service (systemd unit on Linux)
-3. `cai init` is available as a manual repair/re-init command.
-
-`cai` (CLI) and `coreai` (service) are two entry points communicating over **local IPC** (Unix domain socket, JSON-RPC-style protocol).
-
-### Data & file boundaries
-- CoreAI **reads** pi's standard files for baseline info
-- CoreAI **never mutates** pi's native files except via the sanctioned ownership-marking mechanism (§3)
-- All CoreAI-specific state lives in `~/.pi/extensions/pi-coreai/` — namespaced, additive, fully removable on uninstall
+CoreAI is strictly **additive** to pi — it never forks or replaces pi's core behavior, and reuses pi's native agents, skills, and sessions wherever possible.
 
 ---
 
-## 3. Ownership Model — Using pi's Native Objects, Not Reimplementing Them
+## 2. Installation
 
-CoreAI does **not** create its own parallel concept of "agent", "skill", or "session" — it uses pi's built-in agents, skills, and sessions directly, and simply **marks** which of these it manages so it only monitors/acts on its own, never touching the user's unrelated pi objects.
-
-### Marking strategy
-- **Where safe**: if pi's native file format for a given object type tolerates extra fields without breaking pi's own parsing, CoreAI writes a lightweight tag directly into that file (e.g. a `coreai_id` field or comment marker).
-- **Where unsafe**: CoreAI keeps a **side-registry** — now a directory of small JSON files under `state/registry/` (see §9) — mapping pi's native object ID → CoreAI metadata, instead of touching the native file.
-- On first run, CoreAI probes each object type once and records which strategy applies, building an internal capability table (e.g. `agents: tag-safe`, `sessions: registry-only`).
-
-### Adoption model — opt-in via `/autopilot`
-CoreAI never silently scans and adopts pre-existing pi agents/sessions/skills. Adoption is always **user-initiated**:
-
-1. From inside any standard `pi` session, the user runs `/autopilot`.
-2. That session is marked CoreAI-owned (tag-or-registry strategy above).
-3. The **Manager** currently responsible for the relevant Goal (or the Kernel Agent, if this is a fresh standalone adoption) is notified of the new session and its existing context.
-4. The Manager evaluates it like any other task from that point on — folding it into an existing Activity, creating a new one, or handling it directly — and applies the same review/test flow described in §5 once work is claimed done.
-
----
-
-## 4. Agent Hierarchy — Kernel / PM / Worker ✅ (Implemented)
-
-### Roles
-- **Manager** — either `agent|kernel` or a PM Agent that the Kernel has assigned to manage a specific Project
-- **Worker-Agent** — does the actual `develop` work for a Task, under direction of its Project's Manager. Named by profession/specialization (e.g. `agent|gen-xxxx`, `agent|html`)
-
-```
-                ┌────────────────┐
-                │  agent|kernel   │   ← always exists, top-level Manager (shown red)
-                └───────┬────────┘
-        directly manages up to 3 active Projects
-        ┌───────────────┼────────────────┐
-   [Project]        [Project]       ┌──────────────┐
-                                     │  PM Agent A   │  ← assigned as Manager for a NEW
-                                     └──────┬────────┘     Project, only once Kernel already
-                          manages up to 3 active Projects   manages 3 active Projects
-                    ┌───────────────┼───────────────┐
-               [Project]        [Project]      ┌──────────────┐
-                                                │  PM Agent B   │ ← assigned by PM A,
-                                                └───────────────┘   requires Kernel approval
+```bash
+pi install ./path/to/pi-coreai
+# or
+pi install npm:@lalone/coreai
 ```
 
-### Capacity & delegation rule (implemented)
-- Manager capacity is measured in **active Projects**. `agent|kernel` can directly manage up to **3 active Projects** at once (configurable via `cai config set pmProjectLimit <N>`).
-- **PM assignment happens at Project-creation time** (`cai goal`): if `agent|kernel` already manages its limit, the new Project is assigned to a PM Agent (existing PM with spare capacity, or newly spawned). That PM remains the Manager for the entire Project's lifecycle.
-- A PM Agent follows the same rule (configurable `pmProjectLimit`). If a PM Agent needs a **sub-PM**, it requires **explicit Kernel Agent approval** via `SpawnRequest`.
-- Worker-Agent concurrency: up to **3 concurrent tasks per Worker-Agent** (hardcoded, not yet configurable).
-
-### Naming and display conventions (implemented)
-- **Agent names** follow `agent|<profession>` — e.g. `agent|kernel`, `agent|gen-xxxx`, `agent|pm-xxxx`
-- **`cai status` Agent Hierarchy** displays the actual agent name (e.g. `agent|gen-6ef1`), never "Worker"
-- **Color coding**: `agent|kernel` in **red**, PM Agents in **blue**, Worker-Agents in **green** — the word "worker" never appears
-- **Skill names** follow `skill|<skillname>` convention — e.g. `skill|html`, `skill|php`
+The post-install hook creates `~/.pi/extensions/pi-coreai/` and registers `/goal` and `/coreai`. No CLI binary, no `PATH` install, no system service registration.
 
 ---
 
-## 5. Project → Activity → Task Lifecycle ✅ (Implemented)
+## 3. `/goal` — Starting Work
 
-### What "Project" means
-Running `cai goal "<text>"` creates a **Project** (1 Goal = 1 Project). A Project ties together the Manager's oversight session and every Worker-Agent session spawned for its Activities/Tasks.
+1. **"What are you trying to build?"** — free-text goal description.
+2. **"Where should I create the project?"** — current directory, or a new folder path.
+3. **Existing work detection** — if the target folder already has CoreAI state (`state/projects/<id>.json`) or recognizable source code, CoreAI resumes that Project: it re-reads the Project's Tasks and continues from wherever they left off, rather than starting over.
+4. **Model auto-selection** — the Kernel picks a **Thinking Model** (planning/review) and an **Action Model** (development/test) per Task based on the nature of the work. No user input needed unless overridden (§5).
+5. CoreAI creates the Project and the Kernel begins **planning**.
 
-```
-Project (= a Goal, 1:1, owns one Manager for its full lifecycle)
- └─ Activity (group of related tasks, organized by the Kernel Agent)
-     └─ Task (one concrete unit of work assigned to a Worker-Agent)
-```
+Planning output must be a **detailed, explicit guide written for a less-capable model to execute, not to think** — concrete steps, file paths, and acceptance criteria, minimizing judgment calls left to the Worker-Agent.
 
-### ID naming conventions (implemented)
-- **Projects**: `PR-<2word summary>-YYYYMMDDHHMM` (e.g. `PR-CreateA-202607040024`)
-- **Activities**: `ACT-<2word summary>-YYYYMMDDHHMM` (e.g. `ACT-InitialImplementation-202607040024`)
-- **Tasks**: `TA-<2word summary>-YYYYMMDDHHMM` (e.g. `TA-ImplementInitial-202607040024`)
-
-### Step 1 — `research` (performed by the Manager)
-1. Produces **`plan.md`** for the Activity — enumerating Tasks
-2. Produces **`architecture.md`** using the **Aseel visual language** (fetched live from configurable URL)
-3. Assigns each Task to a Worker-Agent
-
-Both files are stored as real Markdown files in `docs/<activity-id>/`.
-
-### Step 2 — `develop` (performed by the Worker-Agent)
-Worker-Agent implements its Task using `architecture.md` as reference. When finished, submits for review.
-
-### Step 3 — `review` (performed by the Manager)
-- Manager reviews each submitted Task
-- Issues found → feedback sent back, Task returns to `develop`
-- Loop repeats until no issues → Task marked **review-passed**
-
-### Step 4 — `test` (performed by the Manager at Activity level)
-- Once **every** Task under an Activity is review-passed → Manager runs the test step
-- Issues found → offending Task reopened to `develop` with feedback attached
-- All tests pass → Activity marked **complete**, all Tasks marked **done**
-
-### State machines (implemented)
-**Task status**: `pending → assigned → in-progress → submitted-for-review → (changes-requested → in-progress, looped) → review-passed → (reopened-for-test-fix → in-progress, looped) → done`
-
-**Activity status**: `pending → researching → in-progress → testing → (issues found → back to in-progress) → complete`
-
-**Project status**: `active → complete` (cleared from dashboard upon completion)
-
-### Per-task model selection
-Each Task can have a `model` attribute. When the Worker-Agent opens `pi` to work on the task, it passes `--model <model>` to pi. If not set, the default model (`piModel` config) is used.
-
-### 5a — Aseel Reference (implemented)
-Config holds a `aseelReferenceUrl` field (default: `https://raw.githubusercontent.com/salehawal/aseel/main/prompt.md`). Before generating `architecture.md`, the Manager fetches this URL and follows its guidance. If the fetch fails, the Activity will retry.
+This is the only way to start a goal — there is no text-argument form.
 
 ---
 
-## 6. Architecture Overview (Current Implementation)
+## 4. `/coreai` — Status & Configuration
 
-```
-┌────────────────────────────────────────────────────────────┐
-│                     cai (CLI — bin/cai)                       │
-│  goal | status | projects | activities | sessions            │
-│  agents | connect | model | task | university | compact       │
-│  approve/deny | spawn-requests | start/stop/restart          │
-│  logs | config | init | completion | help                     │
-└────────────────────┬───────────────────────────────────────┘
-                     │ Unix domain socket, JSON-RPC IPC
-┌────────────────────▼───────────────────────────────────────┐
-│                    coreai (service — service/coreai.mjs)      │
-│                                                                │
-│  ┌──────────────┐    ┌──────────────────────────────┐        │
-│  │ agent|kernel  │    │  PM Agent Pool                │        │
-│  │ (Manager,     │───▶│  (assigned per-Project when   │        │
-│  │  ≤N Projects) │◀──│  Kernel capacity exceeded)     │        │
-│  └──────┬───────┘    └──────────────┬───────────────┘        │
-│         │                           │                          │
-│         ▼                           ▼                          │
-│  ┌──────────────────────────────────────────────────────┐    │
-│  │  Automation Cycle (runs every 5s):                     │    │
-│  │  1. Stuck-work recovery                                │    │
-│  │  2. Research dispatch (pending Activities)             │    │
-│  │  3. Develop dispatch (new Tasks → Worker-Agents)       │    │
-│  │  4. Review pass (submitted Tasks → Manager)            │    │
-│  │  5. Test pass (reviewed Activities → Manager)          │    │
-│  │  6. Manager capacity check (at Project-creation)       │    │
-│  └──────────────────────────────────────────────────────┘    │
-│  ┌──────────────────────────────────────────────────────┐    │
-│  │  Pi SDK Client (service/pi-sdk.mjs)                    │    │
-│  │  - Model fallback (tries models with 'free' in name)   │    │
-│  │  - Rate limiting (configurable maxRetriesPerMinute)    │    │
-│  │  - Reconnection loop (every 30s if disconnected)       │    │
-│  │  - Health checking (periodic test prompts)             │    │
-│  │  - Model discovery (pi --list-models)                  │    │
-│  └──────────────────────────────────────────────────────┘    │
-│  ┌──────────────────────────────────────────────────────┐    │
-│  │  File-based State Store (extensions/store.ts)          │    │
-│  │  projects/ activities/ tasks/ agents/ skills/           │    │
-│  │  spawn_requests/ events/ docs/                          │    │
-│  └──────────────────────────────────────────────────────┘    │
-└────────────────────────────────────────────────────────────┘
+`/coreai` (no arguments) shows a live status view: active Projects, Agent list (kernel = red, Worker-Agents = green — never the word "worker"), current Tasks, and recent activity.
 
-┌────────────────────────────────────────────────────────────┐
-│  Pi Extension (extensions/)                                  │
-│   index.ts — entry point, command registration               │
-│   commands.ts — /autopilot, /goto, /cai IPC commands          │
-│   store.ts — state store (shared with coreai)                │
-│   types.ts — type definitions and ID generation              │
-└────────────────────────────────────────────────────────────┘
+| Subcommand | Description |
+|---|---|
+| `/coreai status` | Same as bare `/coreai` |
+| `/coreai projects` | List all Projects |
+| `/coreai tasks [project-id]` | Flat list of Tasks (optionally scoped to one Project) |
+| `/coreai agents` | List existing Agents and what profession/skill each covers |
+| `/coreai model <phase> <model>` | Override the model for `planning`, `development`, `review`, or `test` |
+| `/coreai model <phase>` | Show the current model for that phase (`auto` if not overridden) |
+| `/coreai maxprojects <N>` | Set how many active Projects the Kernel handles concurrently (default 3) |
+| `/coreai research [--run] [agent-id]` | View or trigger a Research pass for one agent (or all) |
+| `/coreai compact [--dry-run]` | Archive completed Projects/Tasks, prune unused agents |
+| `/coreai config` | View all configuration |
+
+No `/coreai start`, `/coreai stop`, `/coreai init`, no PM approve/deny, no spawn-requests — none of that machinery exists in v4.
+
+---
+
+## 5. Model Selection
+
+- **Default:** automatic. The Kernel assigns a model to each of four phases — `planning`, `development`, `review`, `test` — favoring stronger reasoning models for planning/review and faster/cheaper models for development/test.
+- **Manual override:** `/coreai model <phase> <model>` pins a model for that phase across all Projects until cleared.
+- **Per-task override:** a Task may carry its own `model` field that wins over the phase default.
+- **`maxprojects`:** caps how many Projects the Kernel runs concurrently (default 3). There is no PM tier to overflow into — once at capacity, new goals queue until a slot frees up.
+
+---
+
+## 6. Background / Headless Mode (cron-native)
+
+```bash
+pi --coreai
 ```
 
----
+This is a **single pass, not a daemon**: it wakes up, does one round of work across all active Projects (advance eligible Tasks: plan → develop → review → test → research-if-needed), and exits. It does not loop internally and does not sleep-and-retry.
 
-## 7. `cai` Command Surface ✅ (All Implemented)
+Continuous progress comes from scheduling this yourself:
 
-### `cai goal "<goal text>"`
-Creates a new **Project**. Assigns a Manager per the capacity rule (Kernel if it has <3 active Projects, otherwise a PM). The Project's Manager begins `research` on its first Activity.
+```cron
+* * * * * cd /path/to/project && pi --coreai >> ~/.pi/coreai.log 2>&1
+```
 
-### `cai status [--once]`
-htop-style live dashboard: daemon health, system resource meters (CPU/RAM/Disk/Load), Agent Hierarchy (color-coded), Active Projects with progress, Tasks overview, live activity feed, University summary.
-
-**Agent Hierarchy display:**
-- Shows actual agent names (`agent|kernel`, `agent|gen-6ef1`, `agent|pm-dc7d`) — never "Worker"
-- Color coding: `agent|kernel` in **red**, PM Agents in **blue**, Worker-Agents in **green**
-- Nested by Project: Manager → its active Projects → each Project's Tasks
-
-**Projects display:**
-- **Only active projects** shown with progress bars
-- **"Done today"** summary line showing completed projects/activities/tasks count
-- Each project shows: Manager, task completion (X/Y), workspace path
-
-### `cai projects`
-Lists all Projects with: ID, description, Manager, task counts, workspace path.
-
-### `cai sessions [--project <id>] [--id <session-id>] [--open <session-id>]`
-Lists sessions (active and completed). Use `--open <id>` to open a session directly in `pi`.
-
-### `cai activities`
-Tree/list view of Activities within Projects, each showing: status (`pending`/`researching`/`in-progress`/`testing`/`complete`), its Tasks with individual statuses, and links to `plan.md`/`architecture.md`.
-
-### `cai agents` (or `agent`, `a`)
-Tree view of agent hierarchy with kernel (red), PMs (blue), workers (green), active-Project or active-Task counts.
-
-### `cai connect`
-Forces a Pi connection by sending a test prompt to the configured model.
-
-### `cai models` (or `model`)
-Interactive model search and selection. Queries Pi for available models, allows filtering by typing, navigation with ↑/↓, and selection with Enter. Sets the selected model as default.
-
-### `cai task submit <id>` / `cai task approve <id>` / `cai task done <id>`
-Submit a task for review, approve a reviewed task (mark review-passed), or mark a reviewed task as done.
-
-### `cai approve <spawn-request-id>` / `cai deny <spawn-request-id>`
-Approve or deny spawn requests (sub-PM creation).
-
-### `cai spawn-requests` (or `requests`, `pending`)
-List pending spawn requests awaiting approval.
-
-### `cai university [--run]`
-University status and analysis. Mines history for recurring patterns, clusters skill gaps, updates/creates agent skill files.
-
-### `cai compact [--dry-run] [--older-than <days>]`
-Archives old completed Activities/Tasks, dedupes skill notes, prunes unused agents.
-
-### `cai config` / `cai config set <key> <value>`
-View or set configuration values. **Bash auto-completion** enabled for keys and subcommands.
-
-### `cai completion`
-Outputs a bash completion script. Use: `eval "$(cai completion)"`
-
-### `cai init`
-Internal/repair command — initializes the CoreAI data directory. Normally invoked automatically by pi's install hook.
-
-### Daemon control
-- `cai start` / `cai stop` / `cai restart`
-- `cai logs [--follow | -f]`
-
-### `cai help`
-Shows usage information.
-
-### Bash Completion (Implemented)
-Full bash auto-completion for all commands, subcommands, and config keys. File: `completions/cai.bash`. Dynamic completion of spawn request IDs for `cai approve`/`cai deny` when daemon is running.
-
-### Pi Extension Commands
-- `/autopilot` — adopt current session under CoreAI management
-- `/goto` — show or search the current session's task info
-- `/cai` — quick daemon status check from within pi
+- Interactive `/goal` sessions and cron-triggered `pi --coreai` passes read/write the same file-based state in `~/.pi/extensions/pi-coreai/state/`.
+- Multiple concurrent invocations (interactive + cron, or overlapping cron runs) are safe via simple per-record advisory file locks — no socket, no IPC layer, since only `pi` itself ever touches the files.
 
 ---
 
-## 8. Background Service Loop (`coreai`) ✅ (Implemented)
+## 7. `/autopilot` and `/goto`
 
-Runs every ~5 seconds (`runAutomationCycle` in `service/coreai.mjs`):
-
-1. **Async job queue processing** — processes queued IPC requests
-2. **Pi connection retry** — every 30s if disconnected, attempts reconnection with model fallback
-3. **Stuck-work recovery** — Tasks stuck `in-progress` past a timeout are flagged for Manager attention (`handleStuckTasks()`)
-4. **Research dispatch** — pending Activities trigger `research` step: generates `plan.md` + `architecture.md`, creates and assigns Tasks
-5. **Develop dispatch** — newly-assigned Tasks are handed to Worker-Agents (spawned if needed), execute via Pi SDK (`executeWorkerTask()`)
-6. **Review pass** — Tasks marked `submitted-for-review` are reviewed by Manager; pass → `review-passed`, fail → feedback attached and Task returns to `develop`
-7. **Test pass** — Activities where every Task is `review-passed` undergo testing; pass → Activity `complete` + Tasks `done`; fail → offending Task(s) reopened to `develop`
-8. **Manager capacity check** — evaluated at Project-creation time (`cai goal`): if `agent|kernel` is at capacity, assign to a PM; if PM exceeds capacity, raises `SpawnRequest` for Kernel approval
-9. **Event logging** — every transition is appended to the NDJSON Event log for `cai status`'s activity feed and `university` mining
-10. **Periodic University run** — mines recent Events for recurring patterns, updates/creates skill files
-
-### Pi SDK Client (`service/pi-sdk.mjs`)
-- **Connection**: Creates PiClient instance with configured model
-- **Model fallback**: If the default model fails (rate limit, insufficient credits), tries models with 'free' in their name
-- **Rate limiting**: Configurable `maxRetriesPerMinute` (default 20)
-- **Health checking**: Periodic test prompts to verify connection
-- **Model discovery**: Queries `pi --list-models` to discover available models
-- **Events**: Uses Pi SDK's event system to track task/activity status, execution failures
+- **`/autopilot`** — adopts the current interactive pi session under CoreAI management. Opt-in only. The Kernel is notified and folds the session into an existing or new Project.
+- **`/goto [query]`** — shows or searches Task info relevant to the current session.
 
 ---
 
-## 9. Data Model & Storage ✅ (Implemented)
+## 8. Agent Model (single tier, reuse-first)
 
-All CoreAI state lives under `~/.pi/extensions/pi-coreai/` as plain files. The **StateStore** (`extensions/store.ts`) manages all state in-memory (Maps) and persists to JSON files on every mutation.
+```
+agent|kernel      (red — the only manager, handles all active Projects up to maxprojects)
+ ├─ agent|html    (green, Worker-Agent)
+ ├─ agent|php     (green, Worker-Agent)
+ ├─ agent|cleanup (green, Worker-Agent — dead code / unused dependency sweep)
+ └─ agent|gen-xxxx (green, Worker-Agent, fallback profession)
+```
 
-### File layout (implemented)
+- There is exactly one Manager: `agent|kernel`. No PM tier, no sub-Kernel delegation, no SpawnRequests to approve.
+- **Agent reuse is mandatory:** before creating a Worker-Agent for a Task, the Kernel checks `state/agents/` for an existing agent matching the required profession/skill. It reuses that agent (and its accumulated skill file) rather than creating a duplicate. A new agent is created only when no matching one exists.
+- Skill files follow `skill|<skillname>`, one per agent, updated by Research (§10).
+
+---
+
+## 9. Project → Task Lifecycle
+
+```
+Project (= a Goal, 1:1, owned by the Kernel for its full lifecycle)
+ └─ Task (one concrete unit of work assigned to a Worker-Agent)
+```
+
+There is no Activity grouping layer — Tasks belong directly to a Project.
+
+**Plan** (Kernel): generates `plan.md` (and `architecture.md` if the goal needs one, using the Aseel reference, §9a) and breaks the goal directly into Tasks assigned to Worker-Agents. Plans are written as explicit step-by-step guides for a less-capable model to execute.
+
+**Develop** (Worker-Agent): implements the Task; submits for review.
+
+**Review** (Kernel): pass → `review-passed`; fail → feedback attached, Task loops back to `develop`.
+
+**Test** (Kernel, once every Task in the Project is review-passed): pass → Project moves to **Cleanup**; fail → offending Task(s) reopened to `develop`.
+
+**Cleanup** (Worker-Agent `agent|cleanup`, reused/created once): scans the codebase for dead code and unused npm packages, removes/flags them, and submits its own Task through the same develop → review cycle. Only after this Task is `done` does the Project become `complete`.
+
+### State machines
+- **Task**: `pending → assigned → in-progress → submitted-for-review → (changes-requested → in-progress, looped) → review-passed → (reopened-for-test-fix → in-progress, looped) → done`
+- **Project**: `active → testing → (issues found → back to active) → cleanup → complete`
+
+### 9a — Aseel Reference
+Before generating `architecture.md`, the Kernel fetches a configurable Aseel reference URL (`aseelReferenceUrl` config, default the public Aseel prompt) and follows its guidance. Fetch failure → planning retries, no stale-cache fallback.
+
+---
+
+## 10. Research (replaces University)
+
+There is no periodic mining subsystem. Instead, **Research is per-agent and event-triggered**:
+
+- After a Worker-Agent's Task reaches `done`, or after it fails review/test some threshold number of times, the Kernel runs a short Research pass **scoped to that one agent**.
+- Research reads that agent's own recent Tasks (successes and failures) and updates its `skill|<agent-slug>` file with what worked, what didn't, and what to avoid next time.
+- Research never looks across the whole system for cross-agent patterns and does not generate new agents — it only tunes the skill file of the agent that triggered it.
+- Can also be run manually: `/coreai research [--run] [agent-id]`.
+
+---
+
+## 11. Status Bar Integration
+
+Whenever CoreAI has any active state, pi's own status bar shows a compact summary alongside its normal indicators:
+
+```
+coreai[P=1,T=1 | A=3]
+```
+
+- `P` — active Projects
+- `T` — Tasks currently in-progress (not counting pending/done)
+- `A` — total Agents that exist (kernel + Worker-Agents)
+
+This is separate from the full `/coreai` panel — it's a glanceable indicator, not a report.
+
+---
+
+## 12. Data Storage (file-based, no database, no socket)
 
 ```
 ~/.pi/extensions/pi-coreai/
-├── daemon.sock              # IPC Unix domain socket
-├── daemon.pid               # Daemon PID file
-├── daemon.log               # Daemon log output
-├── status.json              # Cached status data
 ├── state/
 │   ├── projects/<project-id>.json
-│   ├── activities/<activity-id>.json
 │   ├── tasks/<task-id>.json
 │   ├── agents/<agent-id>.json
-│   ├── skills/<skill-id>.json
-│   ├── spawn_requests/<request-id>.json
-│   ├── events/              # Event log files
-│   ├── config.json
-│   └── state.json           # Global state (lastUniversityRun, etc.)
+│   └── config.json                   # per-phase model overrides, maxProjects
+├── events/
+│   └── events-YYYY-MM-DD.ndjson       # append-only, daily rotation
 ├── docs/
-│   └── <activity-id>/
+│   └── <project-id>/
 │       ├── plan.md
 │       └── architecture.md
 └── skills/
-    └── <agent-id>/
-        └── <skill-name>.md
+    └── <agent-slug>.md                # one skill file per agent, tuned by Research
 ```
 
-### Entities (implemented in `extensions/types.ts`)
-
-**Project** — `PR-<2words>-YYYYMMDDHHMM`
-- `id`, `description`, `status` (`active`|`complete`), `created_at`
-- `activity_ids[]`, `manager_agent_id`, `workspaceDir`, `linked_session_ids[]`
-- `summaryDoneToday` (count of completed work for dashboard)
-
-**Activity** — `ACT-<2words>-YYYYMMDDHHMM`
-- `id`, `goal_id`, `title`, `status` (`pending`|`researching`|`in-progress`|`testing`|`complete`)
-- `plan_path`, `architecture_path`
-- `task_ids[]`
-
-**Task** — `TA-<2words>-YYYYMMDDHHMM`
-- `id`, `activity_id`, `title`, `description`
-- `status`: `pending`|`assigned`|`in-progress`|`submitted-for-review`|`changes-requested`|`review-passed`|`reopened-for-test-fix`|`done`
-- `assigned_agent_id`, `attempt_count`
-- `review_feedback[]`, `test_feedback`
-- `model` (optional per-task model override)
-
-**Agent**
-- `id`, `name` (follows `agent|<profession>` convention)
-- `role`: `kernel`|`pm`|`worker`
-- `is_manager_for[]`, `parent_id`, `status`
-- `profession`, `currentTaskIds[]`, `skills[]`
-- Ability files stored as Markdown in state/abilities/
-
-**Skill** — named `skill|<skillname>`
-- `id`, `agent_id`, `name`, `topic`, `source`, `content`
-
-**SpawnRequest**
-- `id` (e.g. `sr-xxxx`), `requesting_pm_id`, `proposed_child_type`, `reason`, `status`
-
-**Event**
-- `timestamp`, `actor_agent_id`, `type`, `message`
-- `project_id`/`activity_id`/`task_id` reference
-- Types: `project-created`|`activity-research-started`|`task-assigned`|`review-pass`|`review-fail`|`test-pass`|`test-fail`|`spawn-request`|`spawn-approved`|`autopilot-adopted`|…
+No `activities/`, no `spawn_requests/`, no `registry/`, no `coreai.sock`, no `daemon.pid` — there is no Activity layer, no PM tier, and no separate daemon process.
 
 ---
 
-## 10. Tech Stack (Implemented)
+## 13. What Was Removed From v3
 
-| Component | Choice |
-|-----------|--------|
-| Runtime | Node.js + TypeScript |
-| `cai` CLI | Node/ESM (`bin/cai`), thin IPC client with TUI dashboard |
-| `coreai` service | Node/ESM (`service/coreai.mjs`), in-process file-backed state |
-| Pi SDK client | `service/pi-sdk.mjs` — connects to Pi via SDK with model resolution + rate limiting |
-| Pi extension shim | TypeScript (`extensions/`) — standard pi extension conventions |
-| IPC | Unix domain socket (Node `net` module), JSON-RPC 2.0 protocol |
-| Storage | **No database** — per-record JSON, NDJSON events, Markdown docs |
-| TUI | Raw ANSI renderer, full-width/htop-style, color-coded with Unicode chars, Vintage Solid Block progress bars |
-| Service supervision | systemd unit (Linux) |
-| Auto-completion | Bash completions (`completions/cai.bash`)
+- The **Activity** layer entirely — Tasks now belong directly to a Project.
+- **PM Agents** and the SpawnRequest/approve/deny flow.
+- **University** as a periodic, system-wide mining subsystem — replaced by per-agent, event-triggered Research.
+- Any notion of an internally-looping headless daemon — `pi --coreai` is a single pass meant to be re-invoked by cron.
+
+All PM/CLI/service ambitions from earlier drafts remain out of scope for this extension — see the separate standalone-product plan if that direction is ever revisited.
 
 ---
 
-## 11. Implementation Status — All Phases Complete ✅
+## 14. Tech Stack
 
-| Phase | Description | Status |
-|-------|-------------|--------|
-| 0 | Extension scaffolding, install hook, file-based state, IPC skeleton | ✅ Implemented |
-| 1 | Kernel-only, single Project, research→develop→review→test pipeline, `cai goal`/`cai status`/`cai activities` | ✅ Implemented |
-| 2 | Real review/test gates with LLM-driven code review and test execution | ✅ Implemented |
-| 3 | `architecture.md` via Aseel (live fetch from configurable URL) | ✅ Implemented |
-| 4 | Manager delegation (PM tier) — 3-project cap, PM assignment, SpawnRequest/approval | ✅ Implemented |
-| 5 | `/autopilot` adoption wiring | ✅ Implemented |
-| 6 | University — mine events for skill-gap clustering, skills named `skill|<skillname>` | ✅ Implemented |
-| 7 | Compact — archive completed Activities/Tasks, dedupe skills, prune agents | ✅ Implemented |
-| 8 | Hardening — budget/depth guardrails, review/test retry caps, configurable limits | ✅ Implemented |
-
-### Configuration options (all implemented)
-| Key | Default | Description |
-|-----|---------|-------------|
-| `piModel` | `openrouter/free` | Default AI model |
-| `lastTestedModel` | `''` | Last successfully tested model |
-| `maxRetriesPerMinute` | `20` | Rate limit for Pi API calls |
-| `maxActiveSessions` | `6` | Max concurrent sessions |
-| `pmProjectLimit` | `3` | Max projects a PM can manage |
-| `workspaceDir` | `~/workstation` | Default project output directory |
-| `budgetCapTokens` | `1000000` | Token budget cap |
-| `budgetCapCost` | `100` | Cost budget cap |
-| `approvalPolicy` | `automatic-first-three` | Auto-approval for first N spawn requests |
-| `reviewStrictness` | `standard` | Review gate strictness |
-| `testStrictness` | `standard` | Test gate strictness |
-| `retryCapPerTask` | `3` | Max retries per task |
-| `aseelReferenceUrl` | (github aseel prompt.md) | URL for architecture.md generation |
-
----
-
-## 12. Resolved Design Decisions
-
-| Question | Resolution |
-|----------|-----------|
-| Worker-Agent concurrency? | 3 concurrent tasks per Worker-Agent (hardcoded) |
-| Review/test loop bound? | `retryCapPerTask` config (default 3) — escalates when exceeded |
-| `architecture.md` notation? | Generated per-activity using Aseel reference, fetched live |
-| `architecture.md` per-Activity or per-Project? | Per-Activity (research happens per-Activity) |
-| PM capacity? | Same as Kernel: `pmProjectLimit` config (default 3) |
-| Budget/cost ceiling scope? | Global per `coreai` instance |
-| Aseel fetch failure handling? | Research retries on failure, no fallback to stale cache |
-| `/autopilot` adoption markers? | Registry-only (side-registry JSON files) |
-| PM Agent naming? | `agent|pm-<short-id>` (e.g. `agent|pm-dc7d`) |
-| Agent-name disambiguation? | Short-id suffix on underlying records (e.g. `agent|gen-6ef1`, `agent|gen-5b33`) |
-| Profession assignment? | Generated by Kernel Agent based on task content |
-| Opening completed sessions? | Must work identically to active sessions — `cai sessions --open <id>` or `cai sessions --id <session-id>` both supported |
+- **Runtime:** Node.js + TypeScript (ESM), as a standard pi extension
+- **Storage:** per-record JSON, NDJSON event log, Markdown docs — no database, no socket
+- **Model access:** pi's own SDK/model plumbing (`pi --list-models`, pi's native model invocation) — CoreAI never talks to model providers directly
+- **Concurrency:** file-level advisory locks so interactive `pi` sessions and cron-triggered `pi --coreai` passes can safely share state
+- **Scheduling:** none built-in — cron (or any process supervisor) drives repeated `pi --coreai` invocations
